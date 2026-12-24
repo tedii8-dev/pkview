@@ -1,0 +1,17 @@
+{
+  "format": "pk-note-pack",
+  "version": 1,
+  "title": "Pendulum — Topic 1 (example)",
+  "folder": "Classical Mechanics",
+  "notes": [
+    { "file": "notes/01-intro.md", "title": "Introduction" },
+    { "file": "notes/02-period.md" }
+  ],
+  "visuals": [
+    { "file": "visuals/pendulum.svg", "kind": "diagram", "title": "Pendulum diagram (example)", "after": "notes/01-intro.md" },
+    { "file": "visuals/pendulum-sim.html", "kind": "simulation", "title": "Pendulum simulator (example)", "after": "notes/02-period.md" }
+  ],
+  "code": [
+    { "file": "code/period.py", "language": "python", "title": "Period calculator" }
+  ]
+}

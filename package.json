@@ -1,0 +1,49 @@
+{
+  "name": "pk-note",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource/lexend": "^5.3.1",
+    "clsx": "^2.1.1",
+    "dompurify": "^3.5.1",
+    "dotenv": "17.3.1",
+    "drizzle-orm": "0.45.2",
+    "firebase": "^12.19.0",
+    "jszip": "^3.10.2",
+    "katex": "^0.18.2",
+    "lucide-react": "^0.546.0",
+    "marked": "^17.0.6",
+    "motion": "^15.0.3",
+    "next": "16.4.6",
+    "pg": "8.20.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "tailwind-merge": "^3.7.3",
+    "turndown": "^7.2.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.17",
+    "@types/katex": "^0.16.8",
+    "@types/node": "22.19.15",
+    "@types/pg": "8.18.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@types/turndown": "^5.0.6",
+    "drizzle-kit": "0.31.10",
+    "eslint": "9.39.4",
+    "eslint-config-next": "16.4.6",
+    "fake-indexeddb": "^6.2.9",
+    "jsdom": "^31.3.0",
+    "postcss": "8.5.23",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3",
+    "vitest": "^3.2.7"
+  }
+}

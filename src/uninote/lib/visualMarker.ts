@@ -1,0 +1,396 @@
+/**
+ * Pk-Note "VS" visuals: diagrams, graphs and code-made simulations.
+ *
+ * This module is the SINGLE source of truth for the visual marker grammar and
+ * for classifying pasted/uploaded code. The preview renderer
+ * (renderContent.ts), the structured editor parser (sectionContent.ts), the
+ * sanitizer, backups and pack import all import from here — they cannot drift
+ * apart, which is exactly the failure mode the image/video code paths avoid by
+ * sharing isMediaLine/updateMediaMarker.
+ *
+ * Marker (mirrors the image/video convention exactly):
+ *   [pk-visual](visual_<sha256>.<ext>) @@center:large@@
+ *
+ * Runnable kinds (anything that works in a browser) are stored as blobs and
+ * rendered in a sandboxed, opaque-origin iframe (simulations) or as an inert
+ * <img> (SVG diagrams). Non-browser languages (C++, Python, …) are never
+ * executed — they are inserted as fenced code blocks instead.
+ */
+
+export type VisualKind = 'simulation' | 'diagram' | 'graph';
+export type VisualSourceKind = 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code';
+
+export interface ClassifiedVisual {
+  kind: VisualKind;
+  sourceKind: VisualSourceKind;
+  /** MIME of the blob that will be stored (harnesses are text/html). */
+  mime: string;
+  ext: string;
+  /** True when the stored blob is a runnable document (html/js/css/json harness). */
+  runnable: boolean;
+  /** Programming language for non-runnable code (fence tag). */
+  language?: string;
+}
+
+export const VISUAL_ID_PATTERN = /^visual_[a-f0-9]{64}\.[a-z0-9]+$/i;
+export const isVisualId = (value: unknown): value is string =>
+  typeof value === 'string' && VISUAL_ID_PATTERN.test(value.trim());
+
+const MARKER_RE = /\[pk-visual\]\(((?:[^()]+|\([^()]*\))+)\)(?:[ \t]*@{2,}(left|center|right)[-:](small|medium|large|full)@{2,})?/i;
+
+export interface ParsedVisualMarker {
+  id: string;
+  align: 'left' | 'center' | 'right';
+  size: 'small' | 'medium' | 'large' | 'full';
+}
+
+/** Parse a whole (already suffix-stripped or not) visual marker line. */
+export function parseVisualMarkerLine(line: string): ParsedVisualMarker | null {
+  if (!line || typeof line !== 'string') return null;
+  const text = line.trim();
+  const match = text.match(MARKER_RE);
+  if (!match) return null;
+  const id = match[1].trim();
+  if (!isVisualId(id) || /\s|@@/.test(id)) return null;
+  return {
+    id,
+    align: ((match[2] || 'center').toLowerCase() as ParsedVisualMarker['align']),
+    size: ((match[3] || 'large').toLowerCase() as ParsedVisualMarker['size']),
+  };
+}
+
+export const isVisualLine = (line: string): boolean => parseVisualMarkerLine(line) !== null;
+
+export function buildVisualMarker(
+  id: string,
+  align: 'left' | 'center' | 'right' = 'center',
+  size: 'small' | 'medium' | 'large' | 'full' = 'large',
+): string {
+  return `[pk-visual](${id}) @@${align}:${size}@@`;
+}
+
+/** Every visual_<id> reference in note content (for hydration/backups). */
+export function getVisualReferences(content: string): string[] {
+  if (!content) return [];
+  const found = content.match(/visual_[a-f0-9]{64}\.[a-z0-9]+/gi) || [];
+  return [...new Set(found.map(value => value.toLowerCase()))];
+}
+
+/* ---------------------------------- MIME ---------------------------------- */
+
+export const MIME_BY_EXT: Record<string, string> = {
+  html: 'text/html', htm: 'text/html',
+  svg: 'image/svg+xml',
+  js: 'text/javascript', mjs: 'text/javascript', cjs: 'text/javascript',
+  css: 'text/css',
+  json: 'application/json',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp',
+  gif: 'image/gif', avif: 'image/avif', bmp: 'image/bmp',
+  txt: 'text/plain', md: 'text/markdown', markdown: 'text/markdown',
+  csv: 'text/csv', xml: 'text/xml',
+};
+
+export const EXT_BY_MIME: Record<string, string> = {
+  'text/html': 'html',
+  'image/svg+xml': 'svg',
+  'text/javascript': 'js',
+  'application/javascript': 'js',
+  'text/css': 'css',
+  'application/json': 'json',
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp',
+  'image/gif': 'gif', 'image/avif': 'avif', 'image/bmp': 'bmp',
+};
+
+export const LANGUAGE_BY_EXT: Record<string, string> = {
+  py: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  ts: 'typescript', mts: 'typescript', cts: 'typescript', tsx: 'tsx', jsx: 'jsx',
+  java: 'java', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp',
+  cs: 'csharp', go: 'go', rs: 'rust', rb: 'ruby', php: 'php', swift: 'swift',
+  kt: 'kotlin', scala: 'scala', pl: 'perl', lua: 'lua', r: 'r', jl: 'julia',
+  m: 'matlab', mm: 'objectivec', sh: 'bash', bash: 'bash', zsh: 'bash',
+  ps1: 'powershell', sql: 'sql', hs: 'haskell', ml: 'ocaml', ex: 'elixir',
+  erl: 'erlang', clj: 'clojure', dart: 'dart', groovy: 'groovy', wasm: 'wasm',
+};
+
+export function extensionOf(filename: string): string {
+  const match = (filename || '').toLowerCase().match(/\.([a-z0-9]+)(?:[?#].*)?$/);
+  return match ? match[1] : '';
+}
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp']);
+
+/* ------------------------------ classification ----------------------------- */
+
+/** Classify by filename extension and/or declared MIME type (no content needed). */
+export function classifyByName(filename: string, mime = ''): ClassifiedVisual | null {
+  const ext = extensionOf(filename);
+  const type = (mime || '').toLowerCase().split(';')[0].trim();
+  if (ext === 'html' || ext === 'htm' || type === 'text/html') {
+    return { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
+  }
+  if (ext === 'svg' || type === 'image/svg+xml') {
+    return { kind: 'diagram', sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', runnable: true };
+  }
+  if (['js', 'mjs', 'cjs'].includes(ext) || type === 'text/javascript' || type === 'application/javascript') {
+    return { kind: 'simulation', sourceKind: 'js', mime: 'text/html', ext: 'html', runnable: true, language: 'javascript' };
+  }
+  if (ext === 'css' || type === 'text/css') {
+    return { kind: 'simulation', sourceKind: 'css', mime: 'text/html', ext: 'html', runnable: true, language: 'css' };
+  }
+  if (ext === 'json' || type === 'application/json') {
+    return { kind: 'diagram', sourceKind: 'json', mime: 'text/html', ext: 'html', runnable: true, language: 'json' };
+  }
+  if (IMAGE_EXTS.has(ext) || type.startsWith('image/')) {
+    return { kind: 'diagram', sourceKind: 'image', mime: type || MIME_BY_EXT[ext] || 'application/octet-stream', ext: EXT_BY_MIME[type] || ext || 'png', runnable: false };
+  }
+  if (ext && (LANGUAGE_BY_EXT[ext] || ['md', 'markdown', 'txt', 'text', 'xml', 'csv'].includes(ext))) {
+    return { kind: 'diagram', sourceKind: 'code', mime: MIME_BY_EXT[ext] || type || 'text/plain', ext, runnable: false, language: LANGUAGE_BY_EXT[ext] || ext };
+  }
+  if (type.startsWith('text/')) {
+    return { kind: 'diagram', sourceKind: 'code', mime: type, ext: 'txt', runnable: false, language: 'text' };
+  }
+  return null;
+}
+
+/** Detect what pasted code/text actually is (used by the paste-code tab). */
+export function detectVisualFromText(text: string): ClassifiedVisual {
+  const trimmed = (text || '').trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('<svg') || lower.includes('<svg')) {
+    return { kind: 'diagram', sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', runnable: true };
+  }
+  if (/^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed) || (trimmed.startsWith('<') && /<(script|style|canvas|div|body|head|section|main|button)\b/i.test(trimmed))) {
+    return { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
+  }
+  if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && looksLikeJson(trimmed)) {
+    return { kind: 'diagram', sourceKind: 'json', mime: 'text/html', ext: 'html', runnable: true, language: 'json' };
+  }
+  if (looksLikeCss(trimmed)) {
+    return { kind: 'simulation', sourceKind: 'css', mime: 'text/html', ext: 'html', runnable: true, language: 'css' };
+  }
+  if (looksLikeJs(trimmed)) {
+    return { kind: 'simulation', sourceKind: 'js', mime: 'text/html', ext: 'html', runnable: true, language: 'javascript' };
+  }
+  return { kind: 'diagram', sourceKind: 'code', mime: 'text/plain', ext: 'txt', runnable: false, language: 'text' };
+}
+
+function looksLikeJson(text: string): boolean {
+  try { JSON.parse(text); return true; } catch { return false; }
+}
+
+function looksLikeCss(text: string): boolean {
+  if (!text.includes('{') || !text.includes('}')) return false;
+  if (text.includes('<')) return false;
+  if (/\b(function|const|let|var|return)\b/.test(text.slice(0, 400))) return false;
+  // @media/@keyframes/@import-led sheets with a declaration inside any block.
+  if (/@(media|keyframes|import|font-face|supports|page|charset)\b/.test(text)) {
+    return /\{[^}]*:[^}]*\}/.test(text);
+  }
+  // selector { property: value; } shapes anywhere, at least one declaration.
+  return /(^|[\n;\s}])([.#*a-zA-Z][^{}\n]*)\{[^}]*:[^}]*\}/.test(text);
+}
+
+function looksLikeJs(text: string): boolean {
+  if (!text.trim()) return false;
+  return /\b(function|const|let|var|class|return|import|export)\b/.test(text)
+    || /=>/.test(text)
+    || /\b(document|window|console|requestAnimationFrame|addEventListener)\b/.test(text)
+    || /;\s*\n/.test(text);
+}
+
+/* --------------------------------- harnesses -------------------------------- */
+
+/**
+ * Tiny bridge injected into every generated simulation document. It forwards
+ * wheel / double-click gestures to the viewer (via postMessage) so zooming
+ * works even when the pointer is over the simulation iframe itself — wheel
+ * events never cross document boundaries on their own. The viewer validates
+ * both the message shape and `event.source` before acting.
+ */
+const BRIDGE_SCRIPT = `<script>(function(){try{
+window.addEventListener('wheel',function(e){parent.postMessage({__pkVisualBridge:1,type:'wheel',deltaY:e.deltaY,ctrlKey:!!e.ctrlKey},'*')},{passive:true});
+window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBridge:1,type:'dblclick'},'*')});
+}catch(_){}})();<\/script>`;
+
+export function injectVisualBridge(html: string): string {
+  if (html.includes('__pkVisualBridge')) return html;
+  const bodyClose = html.toLowerCase().lastIndexOf('</body>');
+  if (bodyClose >= 0) return html.slice(0, bodyClose) + BRIDGE_SCRIPT + html.slice(bodyClose);
+  const htmlClose = html.toLowerCase().lastIndexOf('</html>');
+  if (htmlClose >= 0) return html.slice(0, htmlClose) + BRIDGE_SCRIPT + html.slice(htmlClose);
+  return html + BRIDGE_SCRIPT;
+}
+
+/** Wrap an HTML fragment (no <html> shell) in a minimal runnable document. */
+export function wrapHtmlFragment(source: string): string {
+  if (/<html[\s>]/i.test(source)) return source;
+  return `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Visual</title><style>html,body{margin:0;background:#0c0c0e;color:#e8eaed;font-family:system-ui,sans-serif}</style></head><body>\n${source}\n</body></html>`;
+}
+
+const escapeHtml = (value: string) =>
+  value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+
+/** Wrap a bare JS program in a minimal runnable page (canvas + log console). */
+export function wrapJsAsHtml(source: string): string {
+  const safe = source.replace(/<\/script/gi, '<\\/script');
+  const isModule = /(^|\n)\s*(import|export)\s/.test(source);
+  const scriptType = isModule ? ' type="module"' : '';
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JavaScript visual</title>
+<style>html,body{margin:0;height:100%;background:#0c0c0e;color:#fff;font-family:system-ui,sans-serif}
+#stage{display:flex;flex-direction:column;height:100%}
+canvas{max-width:100%;height:auto}
+#pk-log{margin:0;padding:8px 12px;border-top:1px solid #33343b;font:12px/1.5 ui-monospace,monospace;color:#c9ccd4;white-space:pre-wrap;max-height:30%;overflow:auto}
+#pk-log:empty{display:none}</style></head>
+<body><div id="stage"><canvas id="stage-canvas" width="800" height="450"></canvas><pre id="pk-log"></pre></div>
+<script>
+(function(){
+  var log=document.getElementById('pk-log');
+  function note(s){ if(log){ log.textContent += s + '\\n'; } }
+  ['log','info','warn','error'].forEach(function(k){ var o=console[k].bind(console); console[k]=function(){ try{ note(Array.prototype.map.call(arguments,function(a){ return typeof a==='string'?a:JSON.stringify(a); }).join(' ')); }catch(e){} o.apply(null,arguments); }; });
+  window.addEventListener('error',function(e){ note('Error: '+(e.message||e.error)); });
+  window.__pkCanvas=document.getElementById('stage-canvas');
+  window.__pkCtx=window.__pkCanvas.getContext('2d');
+  window.canvas=window.__pkCanvas;
+  window.ctx=window.__pkCtx;
+  try {
+    var mem={};
+    var shim={getItem:function(k){return k in mem?mem[k]:null;},setItem:function(k,v){mem[k]=String(v);},removeItem:function(k){delete mem[k];},clear:function(){mem={};},key:function(i){var ks=Object.keys(mem);return i<ks.length?ks[i]:null;},get length(){return Object.keys(mem).length;}};
+    Object.defineProperty(window,'localStorage',{value:shim,configurable:true});
+    Object.defineProperty(window,'sessionStorage',{value:shim,configurable:true});
+  } catch(e) {}
+})();
+<\/script>
+<script${scriptType}>
+${safe}
+<\/script>
+</body></html>`;
+}
+
+/** Wrap a CSS stylesheet in a page that demos it on representative elements. */
+export function wrapCssAsHtml(source: string, title = 'CSS visual'): string {
+  const safe = source.replace(/<\/style/gi, '<\\/style');
+  const classes = [...new Set([...source.matchAll(/\.([a-zA-Z_][\w-]*)/g)].map(m => m[1]))].slice(0, 8);
+  const demos = classes.length
+    ? classes.map(c => `<div class="${escapeHtml(c)}">${escapeHtml('.' + c)}</div>`).join('\n')
+    : '<div class="pk-demo">Sample content — headings, text, a <a href="#" onclick="return false">link</a> and a <button type="button">button</button>.</div>';
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escapeHtml(title)}</title><style>
+html,body{margin:0;background:#0c0c0e;color:#e8eaed;font-family:system-ui,sans-serif}
+.pk-wrap{padding:20px;display:flex;flex-direction:column;gap:14px}
+h1,h2,h3{margin:0}.pk-demo{line-height:1.6}
+</style><style>
+${safe}
+</style></head>
+<body><div class="pk-wrap">
+<h1>Heading 1</h1><h2>Heading 2</h2><h3>Heading 3</h3>
+<p>Paragraph text showing your CSS typography, colours and spacing. <a href="#" onclick="return false">A link</a> and <strong>strong text</strong>.</p>
+<button type="button" onclick="this.textContent='Clicked'">A button</button>
+${demos}
+</div></body></html>`;
+}
+
+/** Wrap JSON text in a readable dark page (also a safe way to show data). */
+export function wrapJsonAsHtml(source: string): string {
+  let pretty = source.trim();
+  try { pretty = JSON.stringify(JSON.parse(source), null, 2); } catch { /* keep raw */ }
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JSON visual</title><style>body{margin:0;background:#0c0c0e;color:#e8eaed;font-family:ui-monospace,monospace;padding:16px}
+pre{white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.55}</style></head>
+<body><pre>${escapeHtml(pretty)}</pre></body></html>`;
+}
+
+/* ------------------------------- preparation ------------------------------- */
+
+export interface PreparedVisual {
+  blob: Blob;
+  kind: VisualKind;
+  sourceKind: VisualSourceKind;
+  mime: string;
+  ext: string;
+  language?: string;
+  /** Original source text when the stored blob is a generated harness. */
+  sourceText?: string;
+  title: string;
+}
+
+export const MAX_VISUAL_BYTES = 25 * 1024 * 1024;
+
+function titleFrom(filename: string, fallback: string): string {
+  const base = (filename || '').replace(/^.*[\\/]/, '').replace(/\.[a-z0-9]+$/i, '').trim();
+  return (base || fallback).replace(/[-_]+/g, ' ').slice(0, 120) || fallback;
+}
+
+/**
+ * Turn an uploaded file / pasted code into the blob that will be stored.
+ * HTML and SVG are stored as-is; JS/CSS/JSON get runnable harnesses (the
+ * original source is retained for the viewer's Source tab); images are stored
+ * as-is for the viewer (callers may still route single uploads through the
+ * classic image pipeline instead — see VisualModal).
+ */
+export async function prepareVisualBlob(input: {
+  file?: File | Blob;
+  text?: string;
+  filename?: string;
+  title?: string;
+  kindHint?: VisualKind;
+}): Promise<PreparedVisual> {
+  const filename = input.filename || (input.file instanceof File ? input.file.name : '');
+  const declaredMime = input.file?.type || '';
+  let text = input.text;
+  if (text === undefined && input.file) text = await input.file.text().catch(() => undefined);
+
+  const byName = filename ? classifyByName(filename, declaredMime) : null;
+  // A known programming-language extension is authoritative: never sniff a
+  // .cpp/.py/.java file's contents into a runnable harness. Extensionless
+  // and .txt inputs still get content detection.
+  const extIsCode = Boolean(byName && byName.sourceKind === 'code' && byName.language && byName.language !== 'text');
+  const classified = extIsCode
+    ? byName
+    : (byName && byName.sourceKind !== 'code'
+      ? byName
+      : (text !== undefined ? detectVisualFromText(text) : byName));
+  if (!classified) throw new Error('That file type is not supported as a visual. Use HTML, SVG, JS, CSS, JSON or an image.');
+
+  const title = (input.title || '').trim() || titleFrom(filename, classified.sourceKind === 'code' ? 'Code' : 'Visual');
+  const kind = (input.kindHint || classified.kind) as VisualKind;
+
+  if (classified.sourceKind === 'image') {
+    const blob = input.file instanceof Blob ? input.file : new Blob([text || ''], { type: classified.mime });
+    if (blob.size > MAX_VISUAL_BYTES) throw new Error('Visual exceeds the 25 MB limit.');
+    return { blob, kind, sourceKind: 'image', mime: classified.mime, ext: classified.ext, title };
+  }
+  if (classified.sourceKind === 'code') {
+    throw new Error('This code cannot run in a browser, so it will be inserted as a code block instead.');
+  }
+  const source = text ?? '';
+  if (source.length > MAX_VISUAL_BYTES) throw new Error('Visual exceeds the 25 MB limit.');
+
+  if (classified.sourceKind === 'html') {
+    const doc = injectVisualBridge(wrapHtmlFragment(source));
+    return { blob: new Blob([doc], { type: 'text/html' }), kind, sourceKind: 'html', mime: 'text/html', ext: 'html', title };
+  }
+  if (classified.sourceKind === 'svg') {
+    return { blob: new Blob([source], { type: 'image/svg+xml' }), kind, sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', title };
+  }
+  if (classified.sourceKind === 'js') {
+    return { blob: new Blob([injectVisualBridge(wrapJsAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'js', mime: 'text/html', ext: 'html', language: 'javascript', sourceText: source, title };
+  }
+  if (classified.sourceKind === 'css') {
+    return { blob: new Blob([injectVisualBridge(wrapCssAsHtml(source, title))], { type: 'text/html' }), kind, sourceKind: 'css', mime: 'text/html', ext: 'html', language: 'css', sourceText: source, title };
+  }
+  // json
+  return { blob: new Blob([injectVisualBridge(wrapJsonAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'json', mime: 'text/html', ext: 'html', language: 'json', sourceText: source, title };
+}
+
+/** Fence a code block safely (fence longer than any backtick run inside). */
+export function fencedCodeBlock(code: string, language = '', title = ''): string {
+  let longest = 0;
+  for (const run of code.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
+  const fence = '`'.repeat(Math.max(3, longest + 1));
+  const header = title.trim() ? `${title.trim()}\n\n` : '';
+  return `${header}${fence}${language}\n${code.replace(/\n$/, '')}\n${fence}`;
+}
