@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getLocalVisualRecord, hydrateVisuals, type VisualRecord } from '../lib/visualsStore';
+import { repairVisualBlob } from '../lib/visualMarker';
 
 /**
  * Full-screen viewer for VS visuals: zoom (buttons / wheel / pinch),
@@ -43,11 +44,15 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
 
   useEffect(() => {
     let cancelled = false;
+    const id = String(visualId || '').toLowerCase();
     // Hydrate from the cloud vault too: a visual opened on a second device
     // must resolve through the same fallback the preview uses, not fail cold.
-    void hydrateVisuals(visualId).catch(() => undefined).then(() => getLocalVisualRecord(visualId)).then(rec => {
+    void hydrateVisuals(id).catch(() => undefined).then(() => getLocalVisualRecord(id)).then(async rec => {
       if (cancelled) return;
       if (!rec || rec.blob.size === 0) { setFailed(true); return; }
+      const repaired = await repairVisualBlob(rec.blob, rec.mime).catch(() => null);
+      if (repaired && !cancelled) rec = { ...rec, blob: repaired.blob, mime: repaired.mime, kind: repaired.kind, sourceKind: repaired.sourceKind };
+      if (cancelled) return;
       // Create the object URL in state (never during render): a URL minted in
       // useMemo can be revoked by an effect cleanup while the DOM still uses it.
       const url = URL.createObjectURL(rec.blob);

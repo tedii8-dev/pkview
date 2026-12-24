@@ -52,7 +52,7 @@ describe('code variety: detection', () => {
     expect(detectVisualFromText(svg).sourceKind).toBe('svg');
     const prepared = await prepareVisualBlob({ text: svg });
     expect(prepared.mime).toBe('image/svg+xml');
-    expect(await prepared.blob.text()).toBe(svg);
+    expect(await prepared.blob.text()).toBe(svg.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" '));
   });
   it('04 JS canvas code → harness with ctx/canvas aliases', async () => {
     const prepared = await prepareVisualBlob({ text: 'const ctx = window.__pkCtx;\nctx.fillRect(0,0,10,10);' });

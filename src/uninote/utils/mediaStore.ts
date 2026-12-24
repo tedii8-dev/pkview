@@ -7,6 +7,7 @@ const STORE = 'media';
 interface MediaRecord { id: string; blob: Blob; filename?: string; createdAt: number }
 let database: Promise<IDBDatabase> | undefined;
 const resolved = new Map<string, string>();
+const blobCache = new Map<string, Blob>();
 const resolving = new Map<string, Promise<string>>();
 const listeners = new Set<() => void>();
 let revision = 0;
@@ -103,7 +104,9 @@ async function putBlob(id: string, blob: Blob, filename?: string): Promise<void>
     database = undefined; // Force the healing reopen, then retry exactly once.
     await write();
   }
-  if (!resolved.has(id)) { resolved.set(id, URL.createObjectURL(blob)); notify(); }
+  if (!resolved.has(id)) { cacheResolved(id, URL.createObjectURL(blob)); }
+  blobCache.set(id, blob);
+  notify();
 }
 
 export async function getLocalMediaBlob(id: string): Promise<Blob | null> {
@@ -138,9 +141,27 @@ export async function getAllLocalMediaBlobs(): Promise<{ id: string; blob: Blob;
   }
 }
 
+const EXT_MIME: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp',
+  gif: 'image/gif', avif: 'image/avif', bmp: 'image/bmp', heic: 'image/heic',
+  heif: 'image/heif', svg: 'image/svg+xml',
+};
+
+/** Phones and directory pickers often hand over Blobs with an empty or generic MIME. */
+export function inferImageMime(blob: Blob, filename?: string): string {
+  const declared = (blob.type || '').toLowerCase().split(';')[0].trim();
+  if (declared.startsWith('image/')) return declared;
+  const ext = (filename || '').toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
+  return (ext && EXT_MIME[ext]) || declared || '';
+}
+
 export async function registerLocalBlob(blob: Blob, filename?: string): Promise<string> {
-  if (!blob.type.startsWith('image/')) throw new Error('Please choose an image file');
+  const mime = inferImageMime(blob, filename);
+  if (!mime.startsWith('image/')) throw new Error('Please choose an image file');
   if (blob.size > 100 * 1024 * 1024) throw new Error('Image exceeds the 100 MB limit');
+  // Normalise the Blob's MIME so <img> decoding and Storage contentType agree,
+  // including for files picked from phone folders with no declared type.
+  const normalised = blob.type.toLowerCase() === mime ? blob : new Blob([blob], { type: mime });
   pendingMediaWrites++;
   listeners.forEach(listener => listener());
   try {
@@ -149,14 +170,14 @@ export async function registerLocalBlob(blob: Blob, filename?: string): Promise<
     // than failing the whole insert on a phone.
     let digest: string;
     try {
-      const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+      const hash = await crypto.subtle.digest('SHA-256', await normalised.arrayBuffer());
       digest = [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, '0')).join('');
     } catch {
       digest = `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}${Math.random().toString(16).slice(2)}`.padEnd(64, '0');
     }
-    const extension = blob.type.split('/')[1].replace(/[^a-z0-9]/gi, '');
+    const extension = mime.split('/')[1].replace(/[^a-z0-9]/gi, '') || 'png';
     const id = `media_${digest}.${extension}`;
-    await putBlob(id, blob, filename);
+    await putBlob(id, normalised, filename);
     return id;
   } catch (error) {
     reportStorageFailure('The image could not be saved to the local media vault. No notes or existing images were deleted. Free storage and try again.');
@@ -172,14 +193,29 @@ export async function registerLocalImage(url: string, filename?: string): Promis
 }
 
 const MAX_RESOLVED_URLS = 300;
-function cacheResolved(id: string, url: string) {
+const isReferencedInDom = (id: string): boolean => {
+  if (typeof document === 'undefined') return false;
+  const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+  try { return Boolean(document.querySelector(`[data-raw-url="${escaped}"]`)); } catch { return false; }
+};
+function cacheResolved(id: string, url: string, blob?: Blob) {
+  resolved.delete(id);
   resolved.set(id, url);
-  // Bound Blob-URL memory when browsing many image-heavy notes: revoke the
-  // oldest URLs (already-rendered <img> elements keep their decoded image;
-  // a later resolve simply recreates the URL).
+  if (blob) blobCache.set(id, blob);
+  // Bound Blob-URL memory, but NEVER revoke a URL referenced by an open note:
+  // an evicted URL could otherwise resolve to '' and show broken images.
   while (resolved.size > MAX_RESOLVED_URLS) {
     const oldest = resolved.keys().next().value as string;
-    const stale = resolved.get(oldest); resolved.delete(oldest);
+    if (oldest === id || isReferencedInDom(oldest)) {
+      const entries = [...resolved.entries()].filter(([key]) => key === id || (!isReferencedInDom(key) && key !== oldest));
+      if (!entries.length) break;
+      resolved.clear();
+      entries.forEach(([key, value]) => resolved.set(key, value));
+      continue;
+    }
+    const stale = resolved.get(oldest);
+    resolved.delete(oldest);
+    blobCache.delete(oldest);
     if (stale) { try { URL.revokeObjectURL(stale); } catch { /* noop */ } }
   }
 }
@@ -199,7 +235,7 @@ async function loadObjectUrl(id: string): Promise<string> {
     }
     if (!blob) return '';
     const url = URL.createObjectURL(blob);
-    cacheResolved(id, url);
+    cacheResolved(id, url, blob);
     notify();
     return url;
   })().finally(() => resolving.delete(id)));
@@ -227,6 +263,13 @@ export function resolveLocalImage(url: string): string {
     resolved.set(url, res);
     return res;
   }
+  const cachedBlob = blobCache.get(mediaId);
+  if (cachedBlob) {
+    const fresh = URL.createObjectURL(cachedBlob);
+    cacheResolved(mediaId, fresh, cachedBlob);
+    resolved.set(url, fresh);
+    return fresh;
+  }
 
   // Rendering remains synchronous; subscribers refresh once the Blob is hydrated.
   void loadObjectUrl(mediaId).then(objUrl => {
@@ -239,68 +282,72 @@ export function resolveLocalImage(url: string): string {
   return '';
 }
 
+const CLOUD_IMAGE_BUDGET = 40 * 1024 * 1024;
+
+/** Compress large camera/scan images to a fast, cloud-friendly size. */
 export async function compressImageFile(file: File | Blob, maxWidth = 1920, maxHeight = 1920, quality = 0.85): Promise<Blob> {
-  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml' || file.type === 'image/gif') {
-    return file;
+  const mime = inferImageMime(file, file instanceof File ? file.name : undefined);
+  const normalised = file.type.toLowerCase() === mime ? file : new Blob([file], { type: mime });
+  if (!mime.startsWith('image/') || mime === 'image/svg+xml' || mime === 'image/gif') {
+    return normalised;
   }
-  if (file.size <= 300 * 1024) {
-    return file;
+  if (normalised.size <= 300 * 1024) {
+    return normalised;
   }
   if (typeof Image === 'undefined' || typeof document === 'undefined') {
-    return file;
+    return normalised;
   }
-  return new Promise<Blob>((resolve) => {
+  const decoded = await new Promise<HTMLImageElement | null>((resolve) => {
     const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      let width = img.naturalWidth || img.width;
-      let height = img.naturalHeight || img.height;
-      if (width <= 0 || height <= 0) return resolve(file);
-
-      if (width > maxWidth || height > maxHeight) {
-        if (width / maxWidth > height / maxHeight) {
-          height = Math.round((height * maxWidth) / width);
-          width = maxWidth;
-        } else {
-          width = Math.round((width * maxHeight) / height);
-          height = maxHeight;
-        }
-      }
-      // Hard pixel budget: phone canvases/GPU memory can kill the tab when
-      // decoding or drawing very large camera photos.
-      const MAX_PIXELS = 8_000_000;
-      if (width * height > MAX_PIXELS) {
-        const scale = Math.sqrt(MAX_PIXELS / (width * height));
-        width = Math.max(1, Math.floor(width * scale));
-        height = Math.max(1, Math.floor(height * scale));
-      }
-
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return resolve(file);
-
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, width, height);
-
-      const outputType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
-      canvas.toBlob((blob) => {
-        if (blob && blob.size < file.size) {
-          resolve(blob);
-        } else {
-          resolve(file);
-        }
-      }, outputType, quality);
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(file);
-    };
+    const url = URL.createObjectURL(normalised);
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
     img.src = url;
   });
+  if (!decoded) return normalised;
+  let width = decoded.naturalWidth || decoded.width;
+  let height = decoded.naturalHeight || decoded.height;
+  if (width <= 0 || height <= 0) return normalised;
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return normalised;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  // Progressive passes: preserve full quality for moderate files, step down
+  // dimensions/quality only when the file is large or exceeds the cloud cap.
+  const passes = normalised.size <= CLOUD_IMAGE_BUDGET
+    ? [{ w: maxWidth, h: maxHeight, q: quality }]
+    : [
+      { w: maxWidth, h: maxHeight, q: quality },
+      { w: 1600, h: 1600, q: 0.75 },
+      { w: 1280, h: 1280, q: 0.6 },
+    ];
+  let best: Blob = normalised;
+  for (const pass of passes) {
+    let tw = width, th = height;
+    if (tw > pass.w || th > pass.h) {
+      if (tw / pass.w > th / pass.h) { th = Math.round((th * pass.w) / tw); tw = pass.w; }
+      else { tw = Math.round((tw * pass.h) / th); th = pass.h; }
+    }
+    // Hard pixel budget: phone canvases/GPU memory can kill the tab when
+    // decoding or drawing very large camera photos.
+    const MAX_PIXELS = 8_000_000;
+    if (tw * th > MAX_PIXELS) {
+      const scale = Math.sqrt(MAX_PIXELS / (tw * th));
+      tw = Math.max(1, Math.floor(tw * scale));
+      th = Math.max(1, Math.floor(th * scale));
+    }
+    canvas.width = tw;
+    canvas.height = th;
+    ctx.drawImage(decoded, 0, 0, tw, th);
+    const outputType = mime === 'image/png' ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, outputType, pass.q));
+    if (blob && blob.size < best.size) best = blob;
+    if (best.size <= CLOUD_IMAGE_BUDGET && best.size <= normalised.size * 0.9) break;
+  }
+  return best;
 }
 
 export async function hydrateMedia(content: string): Promise<void> {

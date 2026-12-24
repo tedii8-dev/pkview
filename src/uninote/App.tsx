@@ -23,7 +23,7 @@ import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useR
 import {
   getSupabaseAuth, observeAuth, signInWithEmail, signUpWithEmail, completeRedirectSignIn, logout, retryAccountSync,
   createFolder, renameFolder, deleteFolderRecursive, getAllFolders, moveFolder, uploadVaultBlob, uploadVaultVisual,
-  getAllNotes, createNote, updateNote, deleteNote,
+  getAllNotes, createNote, updateNote, deleteNote, subscribeFolders, subscribeNotes,
   uploadImageFile, saveNoteDirect, saveFolderDirect, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote,
   type AuthUser, type Folder, type Note, type NoteSection,
 } from './supabase';
@@ -45,13 +45,14 @@ import {
   Layers, Pencil, MonitorPlay, Package, Code
 } from 'lucide-react';
 import { cn } from './lib/utils';
+import { getAvatarUrl } from './lib/userIdentity';
+import { attachVisualStatusHandlers, clearRecoveredVisualErrors } from './lib/visualErrorHandlers';
 import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
 import { bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder } from './lib/visualBundle';
-import { isSvgDocument, injectVisualBridge, wrapHtmlFragment } from './lib/visualMarker';
 import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
-import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf } from './lib/visualMarker';
+import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf, normalizeSvgDocument, repairVisualBlob } from './lib/visualMarker';
 import { planPackImport, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
 import { useVisualRevision } from './hooks/useVisualRevision';
 import JSZip from 'jszip';
@@ -59,7 +60,6 @@ import TurndownService from 'turndown';
 import { getLocalMediaBlob, getAllLocalMediaBlobs, registerLocalImage, resolveLocalImage, sanitizeContentImages, getMediaCandidates, getPendingMediaWrites, subscribeMedia, compressImageFile, hydrateMedia } from './utils/mediaStore';
 
 // --- Custom UI Components ---
-const DEFAULT_AVATAR = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="50" fill="%23f1f5f9"/><rect x="22" y="24" width="22" height="18" rx="2" fill="%23cbd5e1" opacity="0.6"/><path d="M26 30h14M26 34h10" stroke="%2394a3b8" stroke-width="1.5" stroke-linecap="round"/><circle cx="50" cy="38" r="15" fill="%23fcd34d"/><path d="M37 32c0-8 6-14 13-14s13 4 13 10c0 4-2 6-4 8-1 0-3-4-8-4s-8 3-9 4c-3-2-5-3-5-4z" fill="%231e293b"/><circle cx="45" cy="38" r="1.8" fill="%230f172a"/><circle cx="55" cy="38" r="1.8" fill="%230f172a"/><path d="M48 43c1 1 3 1 4 0" stroke="%23b45309" stroke-width="1.5" stroke-linecap="round"/><path d="M28 85c0-18 10-26 22-26s22 8 22 26z" fill="%232563eb"/><path d="M44 59l6 14 6-14" fill="%231d4ed8"/><rect x="34" y="68" width="32" height="20" rx="2.5" fill="%230f172a"/><circle cx="50" cy="77" r="1.8" fill="%23ffffff" opacity="0.9"/><path d="M30 88h40a2 2 0 0 1 2 2v1H28v-1a2 2 0 0 1 2-2z" fill="%2364748b"/></svg>`;
 
 const THEMES_LIST = THEMES;
 
@@ -116,6 +116,7 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const accountUidRef = useRef<string | null | undefined>(undefined);
   const authEpochRef = useRef(0);
+  const syncUnsubRef = useRef<(() => void) | null>(null);
   const parentIdRef = useRef<string | null>(null);
   const pwa = React.useSyncExternalStore(subscribePwa, getPwaState, getPwaState);
   const [exportTarget, setExportTarget] = useState<{ notes: Note[]; folders: Folder[]; title: string; sectionIndex?: number } | null>(null);
@@ -314,6 +315,9 @@ export default function App() {
     const isGuest = !uid || uid === 'guest_user';
     const epoch = authEpochRef.current;
     const isCurrent = () => epoch === authEpochRef.current && (isGuest ? !accountUidRef.current : accountUidRef.current === uid);
+    // Stop live subscriptions from the previous account/folder before switching.
+    syncUnsubRef.current?.();
+    syncUnsubRef.current = null;
     if (!isCurrent()) return;
 
     if (isGuest) {
@@ -331,6 +335,31 @@ export default function App() {
       if (!isCurrent()) return;
       setAllFolders(allFolderData);
       setAllVaultNotes(allNotes);
+      // Live multi-device sync via Supabase Realtime (with polling fallback).
+      // Without these subscriptions, edits on another device only appeared
+      // after a manual refresh or full sign-in.
+      const stopFolders = subscribeFolders(uid, folders => {
+        if (!isCurrent()) return;
+        setAllFolders(folders);
+      });
+      const stopNotes = subscribeNotes(uid, notes => {
+        if (!isCurrent()) return;
+        const normalized = notes.map(normalizeNote);
+        setAllVaultNotes(normalized);
+        for (const note of normalized) for (const section of note.sections) {
+          void hydrateMedia(section.content).catch(() => undefined);
+          void hydrateVisuals(section.content).catch(() => undefined);
+        }
+        const open = selectedNoteRef.current;
+        if (open) {
+          const refreshed = normalized.find(n => n.id === open.id);
+          if (refreshed && getTimestampMs(refreshed.updatedAt || refreshed.createdAt) > getTimestampMs(open.updatedAt || open.createdAt)) {
+            selectedNoteRef.current = refreshed;
+            setSelectedNote(refreshed);
+          }
+        }
+      });
+      syncUnsubRef.current = () => { stopFolders(); stopNotes(); };
       // Repair/report pass: hydrate what exists locally or in the cloud, and
       // surface (never hide) references that resolve nowhere.
       for (const note of allNotes) for (const section of note.sections) void hydrateMedia(section.content).catch(() => undefined);
@@ -527,7 +556,10 @@ export default function App() {
       if (getPendingMediaWrites() > 0) { event.preventDefault(); event.returnValue = ''; }
     };
     window.addEventListener('beforeunload', protectPendingMedia);
-    return () => window.removeEventListener('beforeunload', protectPendingMedia);
+    return () => {
+      window.removeEventListener('beforeunload', protectPendingMedia);
+      syncUnsubRef.current?.();
+    };
   }, []);
   useEffect(() => { if (storageWarning) showToast(storageWarning, 'error'); }, [storageWarning, showToast]);
 
@@ -649,7 +681,12 @@ export default function App() {
       const valid = () => !disposed && stillCurrent();
       if (currentUser) {
         try {
-          await retryAccountSync(currentUser.uid);
+          // Drain pending cloud writes/blobs without freezing the account UI;
+          // guest note/folder migration still runs before fetchItems so the
+          // newly claimed items appear immediately.
+          void retryAccountSync(currentUser.uid).catch(() => {
+            if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; Retry cloud sync after checking connectivity and rules.');
+          });
           if (!valid()) return;
           await migrateGuestDataToUser(currentUser.uid, loadGuestFolders(), loadGuestNotes(), currentUser.email, currentUser.displayName);
         } catch (err) {
@@ -718,27 +755,30 @@ export default function App() {
       await saveNoteDirect(uid, { ...n, id: mapId('notes', n.id), folderId: map[`folders:${n.folderId}`] || 'general', isLocalOnly: false, isImported: false });
       claim('notes', n.id);
     }
-    // Migrate all local media blobs from IndexedDB into the user's cloud media vault.
-    // Failures are reported, never silently swallowed: an unreported failure
-    // would look like a successful migration while images stayed local-only.
-    const localBlobs = await getAllLocalMediaBlobs().catch(() => []);
-    let failedMedia = 0;
-    for (const item of localBlobs) {
-      try { await uploadVaultBlob(uid, item.id, { blob: item.blob, mime: item.blob.type, filename: item.filename }); }
-      catch { failedMedia++; }
-    }
-    const localVisuals = await getAllLocalVisualRecords().catch(() => []);
-    let failedVisuals = 0;
-    for (const rec of localVisuals) {
-      try {
-        await uploadVaultVisual(uid, rec.id, {
+    // Migrate local media/visual blobs in the background after notes and folders
+    // are in place. Awaiting dozens of large photos here froze the account
+    // transition and made sync look broken. Failures are still reported and
+    // blobs remain staged in the media outbox for Retry cloud sync.
+    void (async () => {
+      const localBlobs = await getAllLocalMediaBlobs().catch(() => []);
+      const localVisuals = await getAllLocalVisualRecords().catch(() => []);
+      let failedMedia = 0;
+      let failedVisuals = 0;
+      const queue = [
+        ...localBlobs.map(item => () => uploadVaultBlob(uid, item.id, { blob: item.blob, mime: item.blob.type, filename: item.filename }).catch(() => { failedMedia++; })),
+        ...localVisuals.map(rec => () => uploadVaultVisual(uid, rec.id, {
           blob: rec.blob, mime: rec.mime, filename: rec.filename,
           kind: rec.kind, sourceKind: rec.sourceKind, title: rec.title,
-        });
-      } catch { failedVisuals++; }
-    }
-    if (failedMedia) showToast(`${failedMedia} image(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
-    if (failedVisuals) showToast(`${failedVisuals} visual(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
+        }).catch(() => { failedVisuals++; })),
+      ];
+      let cursor = 0;
+      await Promise.allSettled(Array.from({ length: Math.min(3, queue.length) }, async () => {
+        while (cursor < queue.length && accountUidRef.current === uid) await queue[cursor++]();
+      }));
+      if (accountUidRef.current !== uid) return;
+      if (failedMedia) showToast(`${failedMedia} image(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
+      if (failedVisuals) showToast(`${failedVisuals} visual(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
+    })().catch(() => undefined);
   };
 
   const handleAuthSubmit = async (mode: 'signin' | 'signup', email: string, password: string): Promise<AuthSubmitResult> => {
@@ -770,6 +810,17 @@ export default function App() {
   const handleSignOut = async () => {
     editorFlushRef.current?.();
     try { await logout(); } catch { setError('Sign-out failed. You are still signed in; please retry.'); }
+  };
+
+  const handleSwitchAccount = async () => {
+    editorFlushRef.current?.();
+    try {
+      await logout();
+      setIsUserDrawerOpen(false);
+      setIsAuthModalOpen(true);
+    } catch {
+      setError('Sign-out failed. You are still signed in; please retry before switching accounts.');
+    }
   };
 
   const handleSyncLocalToCloud = async () => {
@@ -1402,29 +1453,33 @@ export default function App() {
       const plan = planVaultImport(parsed, destination);
       const mediaMap = new Map<string, string>();
       for (const [id, value] of Object.entries(plan.media)) mediaMap.set(id, await registerLocalImage(value, id));
+      const visualMap = new Map<string, string>();
       for (const [visualId, entry] of Object.entries(plan.visuals)) {
         const { blob, mime } = dataUrlToBlobGeneral(entry.dataUrl);
         let safeBlob = blob;
         let safeMime = mime;
         let safeKind = (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph';
         let safeSource = (entry.sourceKind || 'html') as 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code';
-        // Legacy backups could store an HTML simulation with image/svg+xml;
-        // repair it on import so the preview never shows a broken image alt.
-        if (safeMime === 'image/svg+xml') {
-          const head = (await blob.text().catch(() => '')).trimStart();
-          if (!isSvgDocument(head)) {
-            safeMime = 'text/html'; safeKind = 'simulation'; safeSource = 'html';
-            safeBlob = new Blob([injectVisualBridge(wrapHtmlFragment(head))], { type: 'text/html' });
-          }
+        // Legacy backups could store HTML or malformed SVG with image/svg+xml;
+        // repair BEFORE content-addressing so cloud hash checks stay valid on
+        // every device, then remap the note marker to the repaired ID.
+        const repaired = await repairVisualBlob(safeBlob, safeMime).catch(() => null);
+        if (repaired) {
+          safeBlob = repaired.blob; safeMime = repaired.mime;
+          safeKind = repaired.kind; safeSource = repaired.sourceKind;
         }
-        await registerLocalVisual(safeBlob, {
+        const registeredId = await registerLocalVisual(safeBlob, {
           kind: safeKind, mime: safeMime, sourceKind: safeSource,
           title: entry.title || 'Visual', filename: entry.filename, sourceText: entry.sourceText,
-        }).catch(() => undefined);
+          ext: extensionOf(visualId) || undefined,
+        }).catch(() => null);
+        if (registeredId) visualMap.set(visualId.toLowerCase(), registeredId);
       }
       let missingImages = 0;
       for (const note of plan.notes) for (const section of note.sections) {
         section.content = section.content.replace(/(^|[\s(])(media_[a-zA-Z0-9._-]+)(?=[\s)"']|$)/gm, (_, prefix, id) => prefix + (mediaMap.get(id) || id));
+        section.content = section.content.replace(/visual_[a-f0-9]{64}\.[a-z0-9]+/gi, id =>
+          visualMap.get(id.toLowerCase()) || id);
         section.content = await sanitizeContentImages(section.content);
         for (const id of getMediaReferences(section.content)) if (!(await getLocalMediaBlob(id))) missingImages++;
       }
@@ -1670,7 +1725,7 @@ export default function App() {
                 >
                   <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-white/20 bg-white/10 flex items-center justify-center shrink-0 shadow-sm group-hover:border-accent transition-all">
                     <img
-                      src={user?.photoURL || DEFAULT_AVATAR}
+                      src={getAvatarUrl(user)}
                       alt={activeUser?.displayName || 'User'}
                       className="w-full h-full object-cover"
                       referrerPolicy="no-referrer"
@@ -1763,10 +1818,10 @@ export default function App() {
 
                       {/* User Profile Card */}
                       <div className="flex items-center gap-3.5 p-3.5 rounded-2xl bg-white/[0.04] border border-white/10">
-                        <div className="w-12 h-12 rounded-full overflow-hidden border border-white/15 bg-white/10 flex items-center justify-center shrink-0 shadow-sm">
+                        <div className="w-12 h-12 rounded-full overflow-hidden border border-white/15 bg-white/10 flex items-center justify-center shrink-0 shadow-sm" title={user?.email || 'Local Vault'}>
                           <img
-                            src={user?.photoURL || DEFAULT_AVATAR}
-                            alt={activeUser?.displayName || 'User'}
+                            src={getAvatarUrl(user)}
+                            alt={user ? `${activeUser?.displayName || 'Account'} (${activeUser?.email || ''})` : 'Local Vault'}
                             className="w-full h-full object-cover"
                             referrerPolicy="no-referrer"
                           />
@@ -1971,12 +2026,20 @@ export default function App() {
                     {/* Drawer Footer (Sign Out or Reset Demo) */}
                     <div className="pt-6 border-t border-white/10 space-y-2 mt-6">
                       {user ? (
+                        <>
+                        <button
+                          onClick={() => void handleSwitchAccount()}
+                          className="w-full flex items-center justify-center gap-2 p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-text border border-white/10 transition-all text-xs font-semibold cursor-pointer"
+                        >
+                          <LogIn className="w-4 h-4" /> Switch Account
+                        </button>
                         <button
                           onClick={() => { setIsUserDrawerOpen(false); handleSignOut(); }}
                           className="w-full flex items-center justify-center gap-2 p-3.5 rounded-xl bg-red-950/20 hover:bg-red-950/30 text-red-400 border border-red-900/30 transition-all text-sm font-semibold cursor-pointer shadow-sm active:scale-98"
                         >
                           <LogOut className="w-4 h-4" /> Sign Out (Switch to Local Vault)
                         </button>
+                        </>
                       ) : (
                         <button
                           onClick={() => {
@@ -3057,20 +3120,16 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
   useEffect(() => { void hydrateMedia(content).catch(() => undefined); }, [content]);
   useEffect(() => { void hydrateVisuals(content).catch(() => undefined); }, [content]);
 
-  // A broken diagram/image blob must never degrade to silent alt-text that
-  // looks like placeholder content — mark the wrapper so CSS shows an honest
-  // actionable message and the gear/Open Visual path stays available.
+  // A genuinely broken visual blob gets an honest actionable notice; a
+  // successfully loaded one MUST clear the class. Leaving it sticky after
+  // async hydration was the reason valid code kept showing the error message.
   useEffect(() => {
     const container = renderRef.current;
     if (!container) return;
-    const onMediaError = (e: Event) => {
-      const img = e.target as HTMLImageElement | null;
-      const wrapper = img?.closest?.('.visual-embed-wrapper');
-      if (wrapper) wrapper.classList.add('visual-broken');
-    };
-    container.addEventListener('error', onMediaError, true);
-    return () => container.removeEventListener('error', onMediaError, true);
-  }, []);
+    const detach = attachVisualStatusHandlers(container);
+    clearRecoveredVisualErrors(container);
+    return detach;
+  }, [mediaRevision, visualRevision]);
 
   useEffect(() => {
     if (isEditing) return;
@@ -4058,24 +4117,30 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   };
   const handlePasteIntercept = async (event: ClipboardEvent) => {
     const pastedFiles = Array.from(event.clipboardData.items).map(item => item.getAsFile()).filter((f): f is File => Boolean(f));
-    const file = pastedFiles.find(f => f.type.startsWith('image/') && f.type !== 'image/svg+xml');
+    const imageFiles = pastedFiles.filter(f => f.type.startsWith('image/') && f.type !== 'image/svg+xml');
     const visualFile = pastedFiles.find(f => {
-      if (f === file) return false;
+      if (imageFiles.includes(f)) return false;
       if (/\.zip$/i.test(f.name || '')) return true;
       const classified = classifyByName(f.name || '', f.type || '');
       return Boolean(classified && (classified.runnable || classified.sourceKind === 'code'));
     });
     const html = event.clipboardData.getData('text/html');
     const plain = event.clipboardData.getData('text/plain');
-    if (!file && !visualFile && !html && !plain) return;
+    if (!imageFiles.length && !visualFile && !html && !plain) return;
     event.preventDefault();
     const anchor = captureInsertion();
     flushPendingContent();
     try {
-      if (file) {
-        const fileToUpload = await compressImageFile(file);
-        const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
-        insertForSection(anchor, `\n![Pasted Image](${reference}) @@center:medium@@\n`);
+      if (imageFiles.length) {
+        // Several images can arrive in one clipboard paste (phones/screenshots).
+        // Compress and register them one by one, then insert a single block.
+        const markers: string[] = [];
+        for (const image of imageFiles) {
+          const fileToUpload = await compressImageFile(image);
+          const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, image.name);
+          markers.push(`![Pasted Image](${reference}) @@center:medium@@`);
+        }
+        insertForSection(anchor, `\n${markers.join('\n\n')}\n`);
       } else if (visualFile) {
         await insertVisualFileAtAnchor(anchor, visualFile);
       } else {
@@ -4376,6 +4441,26 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       }
       return true;
     } catch (error: any) { showToast?.('Image could not be saved: ' + error.message, 'error'); return false; }
+  };
+
+  const handleInsertImagesBatch = async (items: { url: string; alt: string; align: 'left' | 'center' | 'right'; size: 'small' | 'medium' | 'large' | 'full' }[]): Promise<boolean> => {
+    const anchor = captureInsertion();
+    flushPendingContent();
+    const markers: string[] = [];
+    for (const item of items) {
+      try {
+        const reference = await registerLocalImage(item.url, item.alt);
+        markers.push(`![${item.alt.replace(/[\[\]\r\n]/g, ' ')}](${reference}) @@${item.align}:${item.size}@@`);
+      } catch (error: any) {
+        showToast?.('Image could not be saved: ' + error.message, 'error');
+        return false;
+      }
+    }
+    if (!insertForSection(anchor, `\n${markers.join('\n\n')}\n`)) {
+      showToast?.('That section no longer exists, so the images were not inserted. They are saved in your media vault.', 'error');
+      return false;
+    }
+    return true;
   };
 
   /** Register an uploaded/pasted file as a VS visual (or code block) at a captured anchor. */
@@ -5598,21 +5683,42 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                     } catch (error: any) { showToast?.('Folder could not be bundled: ' + error.message, 'error'); }
                     return;
                   }
-                  const file = dropped[0].blob as File;
-                  const classified = classifyByName(file.name || '', file.type || '');
-                  const isClassicImage = file.type.startsWith('image/') && file.type !== 'image/svg+xml';
-                  if (!isClassicImage && !classified && !/\.zip$/i.test(file.name || '')) return;
+                  const files = dropped.map(entry => entry.blob as File).filter(Boolean);
+                  const isClassicImage = (f: File) => f.type.startsWith('image/') && f.type !== 'image/svg+xml';
+                  const isVisualDrop = (f: File) => {
+                    const classified = classifyByName(f.name || '', f.type || '');
+                    return Boolean(classified || /\.zip$/i.test(f.name || ''));
+                  };
+                  if (!files.some(f => isClassicImage(f) || isVisualDrop(f))) return;
                   event.preventDefault(); event.stopPropagation();
                   const anchor = captureInsertion();
                   flushPendingContent();
                   try {
-                    if (isClassicImage) {
-                      const fileToUpload = await compressImageFile(file);
-                      const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
-                      insertForSection(anchor, `\n![Dropped Image](${reference}) @@center:medium@@\n`);
-                    } else {
-                      await insertVisualFileAtAnchor(anchor, file);
+                    const markers: string[] = [];
+                    for (const file of files) {
+                      if (isClassicImage(file)) {
+                        const fileToUpload = await compressImageFile(file);
+                        const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
+                        markers.push(`![Dropped Image](${reference}) @@center:medium@@`);
+                      } else if (isVisualDrop(file)) {
+                        if (/\.zip$/i.test(file.name || '')) {
+                          const prepared = await bundleVisualZip(file);
+                          const id = await registerPreparedVisual(prepared, file.name);
+                          markers.push(buildVisualMarker(id, 'center', 'large'));
+                        } else {
+                          const classified = classifyByName(file.name || '', file.type || '');
+                          if (classified && !classified.runnable && classified.sourceKind === 'code') {
+                            const text = await file.text();
+                            markers.push(fencedCodeBlock(text, classified.language || extensionOf(file.name) || 'text'));
+                          } else {
+                            const prepared = await prepareVisualBlob({ file });
+                            const id = await registerPreparedVisual(prepared, file.name || undefined);
+                            markers.push(buildVisualMarker(id, 'center', 'large'));
+                          }
+                        }
+                      }
                     }
+                    if (markers.length) insertForSection(anchor, `\n${markers.join('\n\n')}\n`);
                   } catch (error: any) { showToast?.('File could not be saved: ' + error.message, 'error'); }
                 }}
                 placeholder="Start typing your note... (Markdown and Math supported)"
@@ -6057,6 +6163,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
         onClose={() => setIsImageModalOpen(false)}
         userId={user?.uid || 'guest'}
         onInsert={handleInsertImage}
+        onInsertBatch={handleInsertImagesBatch}
       />
       <VisualModal isOpen={isVisualModalOpen} onClose={() => setIsVisualModalOpen(false)} onInsert={handleInsertVisualResult} />
       <VisualViewer visualId={viewingVisualId} onClose={() => setViewingVisualId(null)} />

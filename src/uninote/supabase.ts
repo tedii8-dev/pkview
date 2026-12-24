@@ -91,18 +91,23 @@ export const observeAuth = (
     return () => undefined;
   }
   let disposed = false;
-  const apply = (user: AuthUser | null) => {
+  let authEvents = 0;
+  const apply = (user: AuthUser | null, fromEvent = false) => {
     if (disposed) return;
+    if (fromEvent) authEvents++;
     currentUser = user;
     callback(user);
   };
   const { data } = getSupabase().auth.onAuthStateChange((_event, session) => {
-    apply(toAuthUser(session?.user));
+    apply(toAuthUser(session?.user), true);
   });
   // getSession resolves from the persisted session and also completes URL
-  // token detection (email confirmation / PKCE) on first load.
+  // token detection (email confirmation / PKCE) on first load. Ignore a slow
+  // initial resolution if a newer auth event already established the user:
+  // otherwise a stale session can flash the previous account's avatar/data.
+  const eventsBeforeSession = authEvents;
   void getSupabase().auth.getSession().then(({ data: result }) => {
-    apply(toAuthUser(result.session?.user));
+    if (authEvents === eventsBeforeSession) apply(toAuthUser(result.session?.user));
   }).catch(err => { if (!disposed) error(err instanceof Error ? err : new Error(String(err))); });
   return () => { disposed = true; data.subscription.unsubscribe(); };
 };
@@ -244,13 +249,27 @@ const accountSync = createAccountSync({
   warn: setCloudWarning,
   async prepare(uid, kind, data) {
     if (kind === 'notes' && !data.deletedAt) {
+      // Sanitize inline data URLs into durable local blobs BEFORE committing
+      // the note, but never await large cloud blob uploads inside the note
+      // write lane: a 40 MB photo would time out the 15 s note commit even
+      // though the upload queue eventually succeeds. Blobs are staged in the
+      // media outbox and drained concurrently by retryAccountSync.
       data.sections = await Promise.all((data as Note).sections.map(async section => ({
         ...section,
-        // Media backup is decoupled from the note commit: the note always
-        // syncs, and blobs stay staged in the outbox for retry.
-        content: await promoteVaultContent(await sanitizeContentImages(section.content), id =>
-          isVisualId(id) ? uploadVaultVisual(uid, id) : uploadVaultImage(uid, id)),
+        content: await sanitizeContentImages(section.content),
       })));
+      const ids = [...new Set((data as Note).sections.flatMap(section =>
+        [...getMediaReferences(section.content), ...getVisualReferences(section.content)]))];
+      for (const id of ids) {
+        try {
+          const task = isVisualId(id) ? uploadVaultVisual(uid, id) : uploadVaultImage(uid, id);
+          void task.catch(() => {
+            if (currentUser?.uid === uid) {
+              setCloudWarning('Some images or visuals are still uploading. Local copies are safe; use Retry cloud sync when connected.');
+            }
+          });
+        } catch { /* stays staged for retry */ }
+      }
     }
     return data;
   },
@@ -304,7 +323,10 @@ export const getAllFolders = (userId: string): Promise<Folder[]> => dedupeRead(`
     saveGuestFolders(merged, userId);
     return merged;
   } catch {
-    if (currentUser?.uid === userId) setCloudWarning('Could not refresh cloud folders. Showing the local account cache; Retry cloud sync when connected.');
+    // Only the active account may read its local cache. Never leak a previous
+    // user's cached folders after sign-out or an account switch.
+    if (currentUser?.uid !== userId) return [];
+    setCloudWarning('Could not refresh cloud folders. Showing the local account cache; Retry cloud sync when connected.');
     return loadGuestFolders(userId);
   }
 });
@@ -363,7 +385,10 @@ export const getAllNotes = (userId: string): Promise<Note[]> => dedupeRead(`note
     saveGuestNotes(merged, userId);
     return merged;
   } catch {
-    if (currentUser?.uid === userId) setCloudWarning('Could not refresh cloud notes. Showing the local account cache; Retry cloud sync when connected.');
+    // Only the active account may read its local cache. Never leak a previous
+    // user's cached notes after sign-out or an account switch.
+    if (currentUser?.uid !== userId) return [];
+    setCloudWarning('Could not refresh cloud notes. Showing the local account cache; Retry cloud sync when connected.');
     return loadGuestNotes(userId);
   }
 });
@@ -471,7 +496,9 @@ export const subscribeNotes = (userId: string, callback: (notes: Note[]) => void
 /* ------------------- Private Storage + media index ------------------- */
 
 export const VAULT_BUCKET = 'vault-media';
-const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+// The private bucket allows 50 MB per object; leave headroom for request
+// overhead while keeping one consistent client-side ceiling.
+const MAX_UPLOAD_BYTES = 45 * 1024 * 1024;
 const enqueueBlobUpload = createWriteQueue();
 const mediaReceiptsKey = (uid: string) => `uninote_media_receipts_${uid}`;
 const mediaOutboxKey = (uid: string) => `uninote_media_outbox_${uid}`;
@@ -514,7 +541,7 @@ export async function uploadVaultBlob(uid: string, id: string, meta?: Partial<Cl
       return id;
     }
     const blob = meta?.blob || local!.blob;
-    if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Blob exceeds the 25 MB cloud upload limit');
+    if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Blob exceeds the 45 MB cloud upload limit');
     const mime = (meta?.mime || local?.mime || blob.type || 'application/octet-stream').toLowerCase();
     const storagePath = `${uid}/${id}`;
     const sb = getSupabase();
@@ -596,14 +623,23 @@ setCloudVisualFetcher(async (id: string): Promise<CloudBlobMeta | null> => {
   return fetchVaultBlobFromCloud(uid, id);
 });
 
+/** Drain staged blobs with bounded parallelism so many large files never stall. */
 export const retryMediaUploads = async (uid: string): Promise<void> => {
-  for (const id of readMediaOutbox(uid)) {
-    try { await uploadVaultBlob(uid, id); } catch { /* stays staged for a later retry */ }
-  }
+  const ids = readMediaOutbox(uid);
+  const concurrency = 3;
+  let cursor = 0;
+  await Promise.allSettled(Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
+    while (cursor < ids.length && currentUser?.uid === uid) {
+      const id = ids[cursor++];
+      try { await uploadVaultBlob(uid, id); } catch { /* stays staged for a later retry */ }
+    }
+  }));
 };
 
-export const retryAccountSync = (uid: string): Promise<void> =>
-  withTimeout((async () => { await retryMediaUploads(uid); await accountSync.retry(uid); })(), 60000, 'Retry cloud sync');
+export const retryAccountSync = async (uid: string): Promise<void> => {
+  assertOwner(uid);
+  await Promise.all([retryMediaUploads(uid), accountSync.retry(uid)]);
+};
 
 /** Health of both image and visual references for a set of notes. */
 export async function checkMediaHealth(uid: string, notes: Note[]): Promise<{ ready: number; missing: string[]; pending: string[] }> {

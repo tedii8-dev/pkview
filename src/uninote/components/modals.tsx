@@ -427,6 +427,8 @@ interface ImageModalProps {
   onClose: () => void;
   userId: string;
   onInsert: (url: string, alt: string, align: 'left' | 'center' | 'right', size: 'small' | 'medium' | 'large' | 'full') => Promise<boolean> | boolean | void;
+  /** Optional batch insert used when several images are chosen at once. */
+  onInsertBatch?: (items: { url: string; alt: string; align: 'left' | 'center' | 'right'; size: 'small' | 'medium' | 'large' | 'full' }[]) => Promise<boolean> | boolean | void;
 }
 
 export const cleanImageUrl = (input: string): string => {
@@ -447,11 +449,11 @@ export const cleanImageUrl = (input: string): string => {
   return trimmed;
 };
 
-export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProps) => {
+export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }: ImageModalProps) => {
   const [mode, setMode] = useState<'upload' | 'url'>('upload');
   const [url, setUrl] = useState('');
   const [alt, setAlt] = useState('');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [align, setAlign] = useState<'left' | 'center' | 'right'>('center');
   const [size, setSize] = useState<'small' | 'medium' | 'large' | 'full'>('medium');
@@ -459,13 +461,23 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
   const [imgError, setImgError] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const previewUrlRef = useRef<string | null>(null);
+  const selectedFile = selectedFiles[0] || null;
+
+  const clearPreview = () => {
+    if (previewUrlRef.current) { try { URL.revokeObjectURL(previewUrlRef.current); } catch { /* noop */ } previewUrlRef.current = null; }
+    setPreviewUrl(null);
+  };
+  useEffect(() => () => {
+    if (previewUrlRef.current) { try { URL.revokeObjectURL(previewUrlRef.current); } catch { /* noop */ } }
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
       setUrl('');
       setAlt('');
-      setSelectedFile(null);
-      setPreviewUrl(null);
+      setSelectedFiles([]);
+      clearPreview();
       setAlign('center');
       setSize('medium');
       setIsUploading(false);
@@ -479,26 +491,25 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
     setUploadError(null);
   }, [url]);
 
-  const handleFileSelect = (file: File) => {
-    setSelectedFile(file);
+  const handleFilesSelect = (files: File[]) => {
+    const images = files.filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|bmp|heic|heif)$/i.test(f.name));
+    if (!images.length) return;
+    setSelectedFiles(images);
     setUploadError(null);
-    if (!alt) {
-      setAlt(file.name.replace(/\.[^/.]+$/, ""));
-    }
-    const objectUrl = URL.createObjectURL(file);
+    if (!alt) setAlt(images[0].name.replace(/\.[^/.]+$/, ""));
+    clearPreview();
+    const objectUrl = URL.createObjectURL(images[0]);
+    previewUrlRef.current = objectUrl;
     setPreviewUrl(objectUrl);
   };
 
   const handleUrlPaste = (e: React.ClipboardEvent) => {
-    const clipboardFiles = e.clipboardData?.files;
-    if (clipboardFiles && clipboardFiles.length > 0) {
-      const file = clipboardFiles[0];
-      if (file.type.startsWith('image/')) {
-        e.preventDefault();
-        setMode('upload');
-        handleFileSelect(file);
-        return;
-      }
+    const clipboardFiles = Array.from(e.clipboardData?.files || []);
+    if (clipboardFiles.length) {
+      e.preventDefault();
+      setMode('upload');
+      handleFilesSelect(clipboardFiles);
+      return;
     }
 
     const pastedText = e.clipboardData?.getData('text');
@@ -513,12 +524,7 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const file = e.dataTransfer.files[0];
-      if (file.type.startsWith('image/')) {
-        handleFileSelect(file);
-      }
-    }
+    handleFilesSelect(Array.from(e.dataTransfer.files || []));
   };
 
   const handleSubmit = async (e?: React.FormEvent) => {
@@ -536,12 +542,18 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
         setUploadError(err?.message || 'The image could not be inserted. Please try again.');
       } finally { setIsUploading(false); }
     } else {
-      if (!selectedFile) return;
+      if (!selectedFiles.length) return;
       setIsUploading(true);
       try {
-        const fileToUpload = await compressImageFile(selectedFile);
-        const uploadedUrl = await uploadImageFile(userId, fileToUpload, selectedFile.name);
-        const ok = await onInsert(uploadedUrl, alt.trim() || selectedFile.name.replace(/\.[^/.]+$/, ""), align, size);
+        const items: { url: string; alt: string; align: 'left' | 'center' | 'right'; size: 'small' | 'medium' | 'large' | 'full' }[] = [];
+        for (const file of selectedFiles) {
+          const fileToUpload = await compressImageFile(file);
+          const uploadedUrl = await uploadImageFile(userId, fileToUpload, file.name);
+          items.push({ url: uploadedUrl, alt: alt.trim() || file.name.replace(/\.[^/.]+$/, ''), align, size });
+        }
+        const ok = items.length > 1 && onInsertBatch
+          ? await onInsertBatch(items)
+          : await onInsert(items[0].url, items[0].alt, items[0].align, items[0].size);
         if (ok !== false) onClose();
         else setUploadError('The image could not be inserted. It has not been added to the note — see the message above and try again.');
       } catch (err: any) {
@@ -616,8 +628,10 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
                     ref={fileInputRef}
                     type="file"
                     accept="image/*"
+                    multiple
                     onChange={(e) => {
-                      if (e.target.files?.[0]) handleFileSelect(e.target.files[0]);
+                      if (e.target.files?.length) handleFilesSelect(Array.from(e.target.files));
+                      e.target.value = '';
                     }}
                     className="hidden"
                   />
@@ -631,8 +645,8 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
                       <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-text/40">
                         <Upload className="w-5 h-5" />
                       </div>
-                      <p className="text-sm font-medium text-text">Click or drag & drop image here</p>
-                      <p className="text-xs text-text/40">Supports PNG, JPG, WebP, GIF, SVG</p>
+                      <p className="text-sm font-medium text-text">Click or drag & drop images here</p>
+                      <p className="text-xs text-text/40">Select several at once · PNG, JPG, WebP, GIF, AVIF · compressed automatically</p>
                     </div>
                   ) : (
                     <div className="relative rounded-2xl overflow-hidden border border-white/10 bg-black/40 p-2 flex items-center gap-3">
@@ -640,12 +654,14 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
                         <img src={previewUrl} alt="Preview" className="w-16 h-16 object-cover rounded-xl border border-white/10 shrink-0" />
                       )}
                       <div className="flex-1 min-w-0 text-left">
-                        <p className="text-xs font-medium text-text truncate">{selectedFile.name}</p>
-                        <p className="text-[11px] text-text/40">{(selectedFile.size / 1024).toFixed(1)} KB</p>
+                        <p className="text-xs font-medium text-text truncate">{selectedFiles.length > 1 ? `${selectedFiles.length} images selected` : selectedFile?.name}</p>
+                        <p className="text-[11px] text-text/40">{selectedFiles.length > 1
+                          ? `${(selectedFiles.reduce((sum, file) => sum + file.size, 0) / 1024 / 1024).toFixed(1)} MB total · saved one by one`
+                          : `${((selectedFile?.size || 0) / 1024).toFixed(1)} KB`}</p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => { setSelectedFile(null); setPreviewUrl(null); }}
+                        onClick={() => { setSelectedFiles([]); clearPreview(); }}
                         className="p-1.5 rounded-lg hover:bg-white/10 text-text/40 hover:text-red-400 transition-colors mr-1"
                       >
                         <X className="w-4 h-4" />

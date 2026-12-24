@@ -169,16 +169,89 @@ const SVG_ROOT_RE = /^(?:<\?xml[^>]*>\s*)?(?:<!doctype\s+svg[^>]*>\s*)?(?:<!--[\
 const FIRST_TAG_RE = /^<\s*([a-zA-Z][a-zA-Z0-9-]*)/;
 
 const HTML_TAGS = new Set([
-  'a', 'article', 'aside', 'audio', 'b', 'blockquote', 'body', 'br', 'button',
+  'a', 'article', 'aside', 'audio', 'b', 'base', 'blockquote', 'body', 'br', 'button',
   'canvas', 'code', 'div', 'em', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
   'head', 'header', 'hr', 'i', 'iframe', 'img', 'input', 'label', 'link', 'main',
-  'nav', 'ol', 'p', 'pre', 'script', 'section', 'select', 'span', 'strong', 'style',
-  'table', 'tbody', 'td', 'textarea', 'th', 'thead', 'tr', 'ul', 'video',
+  'meta', 'nav', 'noscript', 'ol', 'p', 'pre', 'script', 'section', 'select', 'span',
+  'strong', 'style', 'table', 'tbody', 'td', 'textarea', 'th', 'thead', 'title', 'tr',
+  'ul', 'video',
 ]);
 
 /** True only for an actual SVG document root (not an HTML doc containing <svg>). */
 export function isSvgDocument(text: string): boolean {
   return SVG_ROOT_RE.test((text || '').replace(/^\uFEFF/, '').trimStart());
+}
+
+/**
+ * SVG shown via `<img src="blob:…">` is parsed as strict XML, not HTML. Real
+ * snippets copied from chat/IDEs/Figma routinely have a missing xmlns, bare
+ * `&`, HTML-only named entities or invalid control characters — any of which
+ * makes the browser fire `<img onerror>` and show "Visual file could not be
+ * displayed" even though the code is perfectly viewable inline.
+ *
+ * Repair what is safely repairable and verify XML well-formedness with
+ * DOMParser. If it still cannot be a standalone SVG document, return null so
+ * the caller wraps it as an HTML document (HTML's lenient parser renders the
+ * inline <svg> reliably inside the sandboxed viewer).
+ */
+export function normalizeSvgDocument(source: string): string | null {
+  let text = (source || '').replace(/^\uFEFF/, '').trimStart();
+  if (!SVG_ROOT_RE.test(text)) return null;
+  // XML forbids most C0 controls; HTML snippets often carry them accidentally.
+  text = text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  const htmlEntities: Record<string, string> = {
+    nbsp: '&#160;', copy: '&#169;', reg: '&#174;', trade: '&#8482;',
+    amp: '&amp;', lt: '&lt;', gt: '&gt;', quot: '&quot;', apos: '&apos;',
+    mdash: '&#8212;', ndash: '&#8211;', hellip: '&#8230;', bull: '&#8226;',
+    euro: '&#8364;', pound: '&#163;', yen: '&#165;', deg: '&#176;',
+    times: '&#215;', divide: '&#247;', plusmn: '&#177;', laquo: '&#171;',
+    raquo: '&#187;', lsquo: '&#8216;', rsquo: '&#8217;', ldquo: '&#8220;',
+    rdquo: '&#8221;', alpha: '&#945;', beta: '&#946;', pi: '&#960;',
+    sigma: '&#963;', omega: '&#969;', mu: '&#956;',
+  };
+  text = text.replace(/&([A-Za-z][A-Za-z0-9]+);/g, (match, name: string) => htmlEntities[name] || match);
+  // Escape bare ampersands that are not valid XML entity references.
+  text = text.replace(/&(?!(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);)/g, '&amp;');
+  // A standalone SVG image needs the SVG namespace on its root element.
+  const rootTag = text.match(/<svg\b[^>]*>/i)?.[0];
+  if (rootTag && !/xmlns\s*=/i.test(rootTag)) {
+    text = text.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  if (typeof DOMParser !== 'undefined') {
+    try {
+      const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+      const root = doc.documentElement;
+      if (!root || root.localName.toLowerCase() !== 'svg' || doc.getElementsByTagName('parsererror').length) return null;
+      if (!root.getAttribute('xmlns')) return null;
+    } catch {
+      return null;
+    }
+  }
+  return text;
+}
+
+/** Deterministic, content-preserving repair for an SVG visual blob. */
+export async function repairVisualBlob(
+  blob: Blob,
+  mime: string,
+): Promise<{ blob: Blob; mime: string; kind: VisualKind; sourceKind: VisualSourceKind; ext: string } | null> {
+  if (mime !== 'image/svg+xml') return null;
+  const source = await blob.text().catch(() => '');
+  const normalized = normalizeSvgDocument(source);
+  if (normalized !== null) {
+    if (normalized === source) return null;
+    return {
+      blob: new Blob([normalized], { type: 'image/svg+xml' }),
+      mime: 'image/svg+xml', kind: 'diagram', sourceKind: 'svg', ext: 'svg',
+    };
+  }
+  // Malformed or HTML-flavoured SVG: render inline in a sandboxed HTML document
+  // instead of an inert <img> that browsers refuse to decode.
+  const html = injectVisualBridge(wrapHtmlFragment(source));
+  return {
+    blob: new Blob([html], { type: 'text/html' }),
+    mime: 'text/html', kind: 'simulation', sourceKind: 'html', ext: 'html',
+  };
 }
 
 function isHtmlFragment(text: string): boolean {
@@ -445,27 +518,32 @@ export async function prepareVisualBlob(input: {
   const source = text ?? '';
   if (source.length > MAX_VISUAL_BYTES) throw new Error('Visual exceeds the 25 MB limit.');
 
-  // An SVG blob rendered via <img> MUST have an <svg> root; an HTML document
-  // mislabelled as SVG would display as a broken image with its alt text.
-  if (classified.sourceKind === 'svg' && !isSvgDocument(source)) {
-    // An explicitly named .svg upload containing HTML is a broken file:
-    // reject loudly rather than silently converting or showing alt text.
-    if (byName?.sourceKind === 'svg') {
+  // An SVG blob rendered via <img> MUST be a well-formed standalone XML
+  // document. Repair common XML defects; fall back to an inline HTML document
+  // (lenient parser) rather than ever storing an image that browsers reject.
+  if (classified.sourceKind === 'svg') {
+    // An explicitly named .svg upload containing a full HTML document is a
+    // mislabeled file: reject loudly rather than silently executing HTML.
+    if (byName?.sourceKind === 'svg' && HTML_DOC_RE.test(source.trim())) {
       throw new Error('That SVG file does not contain a valid <svg> root element.');
     }
-    if (HTML_DOC_RE.test(source.trim()) || isHtmlFragment(source.trim())) {
-      classified = { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
-    } else {
-      throw new Error('That SVG does not contain a valid <svg> root element.');
+    const normalized = normalizeSvgDocument(source);
+    if (normalized !== null) {
+      return {
+        blob: new Blob([normalized], { type: 'image/svg+xml' }),
+        kind, sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', sourceText: source, title,
+      };
     }
+    const doc = injectVisualBridge(wrapHtmlFragment(source));
+    return {
+      blob: new Blob([doc], { type: 'text/html' }),
+      kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', sourceText: source, title,
+    };
   }
 
   if (classified.sourceKind === 'html') {
     const doc = injectVisualBridge(wrapHtmlFragment(source));
     return { blob: new Blob([doc], { type: 'text/html' }), kind, sourceKind: 'html', mime: 'text/html', ext: 'html', title };
-  }
-  if (classified.sourceKind === 'svg') {
-    return { blob: new Blob([source], { type: 'image/svg+xml' }), kind, sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', title };
   }
   if (classified.sourceKind === 'js') {
     return { blob: new Blob([injectVisualBridge(wrapJsAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'js', mime: 'text/html', ext: 'html', language: 'javascript', sourceText: source, title };

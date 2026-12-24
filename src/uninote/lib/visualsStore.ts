@@ -10,8 +10,7 @@
  */
 import { reportStorageFailure } from './localPersistence';
 import {
-  getVisualReferences, isVisualId, EXT_BY_MIME, isSvgDocument,
-  injectVisualBridge, wrapHtmlFragment,
+  getVisualReferences, isVisualId, EXT_BY_MIME, repairVisualBlob,
   type PreparedVisual, type VisualKind, type VisualSourceKind,
 } from './visualMarker';
 
@@ -41,6 +40,10 @@ export interface VisualMeta {
 
 let database: Promise<IDBDatabase> | undefined;
 const resolved = new Map<string, VisualMeta>();
+// Keep hydrated Blobs in memory alongside their blob: URLs so an LRU-evicted
+// URL can be recreated SYNCHRONOUSLY during render. Without this, evicting a
+// URL while its note is open yields `<img src="">` → a permanent broken visual.
+const blobCache = new Map<string, { blob: Blob; meta: VisualMeta }>();
 const resolving = new Map<string, Promise<VisualMeta | null>>();
 const listeners = new Set<() => void>();
 let revision = 0;
@@ -124,12 +127,30 @@ async function contentHashHex(bytes: Uint8Array): Promise<string> {
 }
 
 const MAX_RESOLVED_URLS = 300;
-function cacheResolved(id: string, meta: VisualMeta) {
+const isReferencedInDom = (id: string): boolean => {
+  if (typeof document === 'undefined') return false;
+  const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+  try { return Boolean(document.querySelector(`[data-visual-id="${escaped}"]`)); } catch { return false; }
+};
+function cacheResolved(id: string, meta: VisualMeta, blob?: Blob) {
+  resolved.delete(id); // refresh LRU position
   resolved.set(id, meta);
+  if (blob) blobCache.set(id, { blob, meta });
   while (resolved.size > MAX_RESOLVED_URLS) {
     const oldest = resolved.keys().next().value as string;
+    if (oldest === id || isReferencedInDom(oldest)) {
+      // Never revoke a URL that an open note currently renders. Skipping the
+      // oldest entry and continuing protects active visuals without leaking
+      // unbounded URLs (active DOM count bounds the temporary excess).
+      const entries = [...resolved.entries()].filter(([key]) => key === id || (!isReferencedInDom(key) && key !== oldest));
+      if (!entries.length) break;
+      resolved.clear();
+      entries.forEach(([key, value]) => resolved.set(key, value));
+      continue;
+    }
     const stale = resolved.get(oldest);
     resolved.delete(oldest);
+    blobCache.delete(oldest);
     if (stale) { try { URL.revokeObjectURL(stale.url); } catch { /* noop */ } }
   }
 }
@@ -154,17 +175,21 @@ async function putRecord(record: VisualRecord): Promise<void> {
     cacheResolved(record.id, {
       url: URL.createObjectURL(record.blob),
       kind: record.kind, mime: record.mime, sourceKind: record.sourceKind, title: record.title,
-    });
+    }, record.blob);
     notify();
+  } else {
+    const meta = resolved.get(record.id);
+    if (meta) blobCache.set(record.id, { blob: record.blob, meta });
   }
 }
 
 export async function getLocalVisualRecord(id: string): Promise<VisualRecord | null> {
-  if (!isVisualId(id)) return null;
+  const key = String(id || '').toLowerCase();
+  if (!isVisualId(key)) return null;
   try {
     const db = await openVault();
     return await new Promise<VisualRecord | null>((resolve, reject) => {
-      const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(id);
+      const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
       request.onsuccess = () => resolve((request.result as VisualRecord | undefined) || null);
       request.onerror = () => reject(request.error || new Error('Cannot read visual'));
     });
@@ -193,6 +218,13 @@ export async function computeVisualId(blob: Blob, ext?: string): Promise<string>
   const digest = await contentHashHex(bytes);
   const cleanExt = (ext || EXT_BY_MIME[blob.type] || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
   return `visual_${digest}.${cleanExt}`;
+}
+
+/** Same content digest as the ID (extension/MIME classification may be repaired). */
+async function matchesVisualIdDigest(blob: Blob, id: string): Promise<boolean> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const digest = await contentHashHex(bytes);
+  return `visual_${digest}` === id.split('.')[0];
 }
 
 export async function registerLocalVisual(
@@ -230,13 +262,27 @@ export async function registerPreparedVisual(prepared: PreparedVisual, filename?
 
 /** Synchronous resolution for the renderers (empty string until hydrated). */
 export function resolveLocalVisual(id: string): string {
-  if (!isVisualId(id)) return '';
-  return resolved.get(id.toLowerCase())?.url || '';
+  const key = String(id || '').toLowerCase();
+  if (!isVisualId(key)) return '';
+  if (resolved.has(key)) return resolved.get(key)!.url;
+  // Recreate an evicted URL from the cached Blob instead of returning '' (which
+  // produced `<img src="">` and a permanent broken-visual error message).
+  const cached = blobCache.get(key);
+  if (cached) {
+    // Safe to mint here: cacheResolved keeps URLs alive while their DOM nodes
+    // reference them, so no effect cleanup can revoke a URL still on screen.
+    const meta = { ...cached.meta, url: URL.createObjectURL(cached.blob) };
+    cacheResolved(key, meta, cached.blob);
+    return meta.url;
+  }
+  void loadVisual(key).catch(() => null);
+  return '';
 }
 
 export function getLocalVisualMeta(id: string): VisualMeta | null {
-  if (!isVisualId(id)) return null;
-  return resolved.get(id.toLowerCase()) || null;
+  const key = String(id || '').toLowerCase();
+  if (!isVisualId(key)) return null;
+  return resolved.get(key) || null;
 }
 
 async function loadVisual(id: string): Promise<VisualMeta | null> {
@@ -258,17 +304,17 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
           let blob = source.blob;
           const title = source.title || 'Visual';
           const ext = extensionFromId(key);
-          // Content-addressed IDs must match the bytes; never cache mismatched
-          // cloud content under a requested visual ID.
-          if (await computeVisualId(source.blob, ext) !== key) {
+          // Content-addressed IDs must match the bytes; allow only an
+          // extension/MIME repair of the exact same content digest.
+          if (!(await matchesVisualIdDigest(source.blob, key))) {
             console.warn('Cloud visual hash mismatch for', key);
             return null;
           }
-          // Repair legacy cloud records whose HTML was mislabelled image/svg+xml.
-          if (mime === 'image/svg+xml' && !(await isSvgDocument(await blob.text().catch(() => '')))) {
-            const repaired = injectVisualBridge(wrapHtmlFragment(await blob.text().catch(() => '')));
-            blob = new Blob([repaired], { type: 'text/html' });
-            mime = 'text/html'; kind = 'simulation'; sourceKind = 'html';
+          // Repair legacy/hand-edited SVG records that browsers refuse to decode.
+          const repaired = await repairVisualBlob(blob, mime);
+          if (repaired) {
+            blob = repaired.blob; mime = repaired.mime;
+            kind = repaired.kind; sourceKind = repaired.sourceKind;
           }
           await registerLocalVisual(blob, {
             kind, mime, sourceKind, title, filename: source.filename, ext,
@@ -280,13 +326,26 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
       }
     }
     if (!record) return null;
-    // registerLocalVisual already cached a URL while hydrating from cloud.
-    if (resolved.has(key)) return resolved.get(key)!;
+    // Repair a stored SVG that is not valid standalone XML (e.g. from an older
+    // backup). Keep the original bytes in IndexedDB so content-addressed cloud
+    // uploads/hydration keep matching the ID; serve the repaired blob in memory.
+    const repaired = await repairVisualBlob(record.blob, record.mime);
+    if (repaired) {
+      record = {
+        ...record, blob: repaired.blob, mime: repaired.mime,
+        kind: repaired.kind, sourceKind: repaired.sourceKind,
+      };
+    }
+    const existing = resolved.get(key);
+    if (existing && blobCache.get(key)?.blob === record.blob) {
+      // putRecord/registerLocalVisual already minted the URL.
+      return existing;
+    }
     const meta: VisualMeta = {
       url: URL.createObjectURL(record.blob),
       kind: record.kind, mime: record.mime, sourceKind: record.sourceKind, title: record.title,
     };
-    cacheResolved(key, meta);
+    cacheResolved(key, meta, record.blob);
     notify();
     return meta;
   })().finally(() => { resolving.delete(key); }));

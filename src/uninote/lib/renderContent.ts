@@ -92,10 +92,12 @@ export const renderContent = (text: string) => {
       const isSimulation = kind === 'simulation' || meta?.mime === 'text/html';
       const inner = !meta
         ? `<div class="w-full rounded-2xl border border-white/10 bg-black/40 flex items-center justify-center text-text/40 text-sm" style="aspect-ratio: 16/10;">Loading visual…</div>`
-        : isSimulation
-          ? `<iframe data-visual-id="${id}" src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-2xl pointer-events-auto"></iframe>`
-          : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
-      const aspectStyle = isSimulation || !meta ? 'aspect-ratio: 16/10;' : '';
+        : !displayUrl
+          ? `<div class="w-full rounded-2xl border border-white/10 bg-black/40 flex items-center justify-center text-text/40 text-sm" style="aspect-ratio: 16/10;">Loading visual…</div>`
+          : isSimulation
+            ? `<iframe data-visual-id="${id}" src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-2xl pointer-events-auto"></iframe>`
+            : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
+      const aspectStyle = isSimulation || !meta || !displayUrl ? 'aspect-ratio: 16/10;' : '';
       const embedHtml = `<div class="media-embed-wrapper visual-embed-wrapper block relative rounded-2xl my-4" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-visual-kind="${kind}" data-align="${align}" data-size="${size}" style="width: ${widthPercent}; max-width: 100%; min-width: ${minWidth}; margin-left: ${marginLeft}; margin-right: ${marginRight}; ${aspectStyle}">${inner}<button type="button" class="media-adjust-trigger group/gear pointer-events-auto absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/80 hover:bg-accent hover:text-black text-white/90 border border-white/20 backdrop-blur-md flex items-center justify-center shadow-xl z-30 transition-all cursor-pointer hover:scale-110 active:scale-95" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-align="${align}" data-size="${size}" title="Adjust Visual Size & Alignment" aria-label="Adjust Visual Size & Alignment">${MEDIA_GEAR_ICON_HTML}</button></div>`;
       const placeholder = `VISUALTOKENX${visualBlocks.length}X`;
       visualBlocks.push(embedHtml);

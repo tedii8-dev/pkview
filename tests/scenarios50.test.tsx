@@ -102,7 +102,7 @@ describe('A — reported paste bug and classification (1–15)', () => {
     const svg = '<svg viewBox="0 0 4 4"><circle cx="2" cy="2" r="2"/></svg>';
     const p = await prepareVisualBlob({ text: '```svg\n' + svg + '\n```' });
     expect(p.mime).toBe('image/svg+xml');
-    expect(await p.blob.text()).toBe(svg);
+    expect(await p.blob.text()).toBe(svg.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" '));
   });
 
   it('11 fenced ```python → non-runnable code with python language, fence unwrapped', () => {
@@ -206,7 +206,7 @@ describe('C — malformed / hostile uploads (26–33)', () => {
     const svg = '<svg viewBox="0 0 5 5"><circle cx="2" cy="2" r="2"/></svg>';
     const p = await prepareVisualBlob({ file: fileOf(svg, 'ok.svg') });
     expect(p.mime).toBe('image/svg+xml');
-    expect(await p.blob.text()).toBe(svg);
+    expect(await p.blob.text()).toBe(svg.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" '));
   });
 
   it('28 .html file with BOM + markdown fence → stripped and wrapped', async () => {
