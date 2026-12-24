@@ -462,9 +462,15 @@ is ever required.
   the hero buttons (live Notes/Folders/Sections counts, silver-edged dark tiles) — if you meant
   a specific *Bento* typeface rather than the bento layout, send the font file/link and it swaps
   into `.font-hero`/body stacks in minutes.
-- **Deployment plumbing:** Vercel project **`pk-note`** → `pk-note.vercel.app`, with
-  `NEXT_PUBLIC_SUPABASE_URL` + publishable key env vars set (ready for Phase B; the app remains
-  fully functional offline/local-first today, exactly as designed upstream).
+- **Deployment plumbing:** Vercel project **`pk-note`** created (this reserves the
+  `pk-note.vercel.app` production domain), with `NEXT_PUBLIC_SUPABASE_URL` + publishable key
+  env vars set (ready for Phase B; the app remains fully functional offline/local-first today,
+  exactly as designed upstream). **One manual step remains:** the Vercel account has no GitHub
+  "Login Connection", so the first deployment (`dpl_62ZuvxeJGbALEaG9QLZdMZgWV41i`) failed with
+  `git_info_fail` before building. Connect the `tedii8-dev` GitHub account once in
+  vercel.com → Settings → Git, link project `pk-note` to `tedii8-dev/pkview`, and redeploys
+  (including from this branch) work immediately. The exact commit builds cleanly — verified
+  locally with `next build` + `next start` smoke tests (§10).
 - Final scan: typecheck/build re-run, user-facing "Uni.Note" grep, secrets check (§10 results).
 
 ## 10. Verification of this pass

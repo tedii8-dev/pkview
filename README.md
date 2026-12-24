@@ -13,7 +13,7 @@ images/YouTube. Full audit, pack-format spec, risk register and scored plan:
 [`docs/PLAN-pk-note-visuals.md`](docs/PLAN-pk-note-visuals.md) ·
 [`docs/PACK-FORMAT.md`](docs/PACK-FORMAT.md) · example pack: `docs/pack-example.zip`.
 
-**Production target:** Vercel project `pk-note` → https://pk-note.vercel.app ·
+**Production target:** Vercel project `pk-note` → https://pk-note.vercel.app (project + Supabase env vars created; first deploy pending a one-time GitHub connection in the Vercel dashboard — see plan §9) ·
 Supabase project `uni-note` (schema-ready; sync migration is Phase B of the plan).
 
 ---
