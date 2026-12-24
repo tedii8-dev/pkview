@@ -16,6 +16,7 @@
 7. **Cloud-hydrated legacy SVG repaired into an orphaned ID** — `visualsStore.loadVisual` verified the cloud bytes matched `visual_<sha256>`, then repaired invalid SVG XML (bare `&`, missing `xmlns`) and called `registerLocalVisual`, which re-hashed the *repaired* bytes into a different ID. The local record was stored under the new ID, `getLocalVisualRecord(originalId)` returned null, and the note's visual never rendered after cloud hydration. Added `registerLocalVisualAs` to persist repaired bytes under the verified original ID; verified in real Chromium with a fresh-device cloud mock.
 8. **Hydrated visuals re-uploaded with repaired bytes** — saving a cloud-hydrated note re-uploaded the locally repaired blob under `<uid>/<originalId>`, overwriting the cloud's digest-matching bytes and breaking every other device. `fetchVaultBlobFromCloud` now writes the cloud receipt on successful download so hydrated blobs are never re-uploaded; verified two fresh devices in real Chromium with cloud byte hashes intact.
 9. **Initial cloud fetch hydrated images but not visuals** — `fetchItems` called `hydrateMedia` for every section but omitted `hydrateVisuals`, leaving visuals unhydrated after sign-in (and causing `checkMediaHealth` to report false "missing" warnings). Both now hydrate on initial cloud load.
+10. **Wrong SVG `xmlns` accepted as valid (exact user repro)** — the user's "Normal Force (N) — 3D Free-Body View" SVG declared `xmlns="http://w3.org"` instead of `http://www.w3.org/2000/svg`. XML parses cleanly with that namespace (no `parsererror`), so `normalizeSvgDocument` accepted it and stored it as `image/svg+xml`; Chromium refuses to decode a non-SVG-namespace root in `<img>`, firing `onerror` → `"Visual file could not be displayed"`. Fixed by repairing missing **and wrong** `xmlns` values to the canonical SVG namespace and validating `root.namespaceURI === 'http://www.w3.org/2000/svg'`. Added `repairVisualAsset` + capture-error self-healing in `visualErrorHandlers.ts` so already-saved bad-byte visuals repair under their original ID and refresh their `<img>` in place. Verified both fresh insert and cloud hydration of the user's exact SVG in real Chromium (`naturalWidth: 228`, `broken:false`, zero replacement uploads).
 
 ## 2. Full-platform architectural & sensitivity analysis
 - [x] 2.1 Note editor (raw textarea, structured editor, paste/drop, selection anchors, autosave, undo/redo, section splits, markers).
@@ -47,7 +48,7 @@
 - [x] 5.5 Offline → online sync, account switching, quota failure handling, corrupted blobs, hostile content (sandbox `allow-scripts` only, no `allow-same-origin`).
 
 ## 6. Final gate
-- [x] 6.1 `npm run typecheck`, touched-file `npx eslint` (all touched lib/test files clean; 17 pre-existing `react-hooks/immutability` errors in untouched `App.tsx` lines), `npm test` (162/162), `npm run build`.
+- [x] 6.1 `npm run typecheck`, touched-file `npx eslint` (all touched lib/test files clean; 17 pre-existing `react-hooks/immutability` errors in untouched `App.tsx` lines), `npm test` (164/164), `npm run build`.
 - [x] 6.2 Verified shipped production bundle and live `/api/health` after deploy.
 - [x] 6.3 Honest scan, grade recorded in `GRADE.md` with explicit limitations.
 
@@ -59,3 +60,4 @@
 - [x] 7.5 Guest-mode regression suite: 10 visuals inserted via Paste Code (7 shapes), Upload File (3 files), and clipboard SVG paste; Save, reload, and 3 edit/save cycles — 0 problems.
 - [x] 7.6 JSON backup export → local wipe → import → reload, and study-pack ZIP import → section 2 → reload — 0 problems.
 - [x] 7.7 Ran all 5 suites 3 consecutive times (15 real-browser runs): 0 `"Visual file could not be displayed"`, 0 `.visual-broken`, 0 `::before` error content, 0 unresolved `Loading visual…` placeholders.
+- [x] 7.8 Reproduced the user's exact `"Normal Force (N) — 3D Free-Body View"` SVG (`xmlns="http://w3.org"`): failed before the fix (`naturalWidth:0`, `.visual-broken` with error text), passes after (`naturalWidth:228`, `broken:false`) both on fresh insert and on fresh-device cloud hydration, with 0 replacement cloud uploads.

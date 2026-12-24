@@ -31,6 +31,50 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
     expect(await p.blob.text()).toContain('A &amp; B &#160; C');
   });
 
+  it('repairs a wrong SVG xmlns (e.g. http://w3.org) that browsers refuse to decode', async () => {
+    const raw = '<svg xmlns="http://w3.org" viewBox="0 0 850 560">'
+      + '<text x="10" y="20" font-weight=\n"600">Normal Force (N)</text></svg>';
+    expect(normalizeSvgDocument(raw)).toContain('xmlns="http://www.w3.org/2000/svg"');
+    const p = await prepareVisualBlob({ text: raw });
+    expect(p.mime).toBe('image/svg+xml');
+    const text = await p.blob.text();
+    expect(text).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(text).not.toContain('http://w3.org');
+    const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+    expect(doc.documentElement.namespaceURI).toBe('http://www.w3.org/2000/svg');
+    // Legacy storage already holds the bad bytes: the repair path must fix it on hydration.
+    const repaired = await repairVisualBlob(new Blob([raw], { type: 'image/svg+xml' }), 'image/svg+xml');
+    expect(repaired?.mime).toBe('image/svg+xml');
+    expect(await repaired!.blob.text()).toContain('xmlns="http://www.w3.org/2000/svg"');
+  });
+
+  it('self-heals a stored wrong-xmlns SVG when its <img> fails to decode', async () => {
+    const legacy = '<svg xmlns="http://w3.org" viewBox="0 0 10 10"><text x="1" y="5">N &amp; mg</text></svg>';
+    const badBlob = new Blob([legacy], { type: 'image/svg+xml' });
+    const id = await registerLocalVisual(badBlob, {
+      kind: 'diagram', mime: 'image/svg+xml', sourceKind: 'svg', title: 'Legacy NS',
+    });
+    const html = renderContent(`[pk-visual](${id}) @@center:large@@`);
+    const container = document.createElement('div');
+    container.innerHTML = sanitizeNoteHtml(html);
+    document.body.appendChild(container);
+    const detach = attachVisualStatusHandlers(container);
+    const img = container.querySelector('.visual-embed-wrapper img') as HTMLImageElement;
+    const oldSrc = resolveLocalVisual(id);
+    expect(img).toBeTruthy();
+    expect(img.getAttribute('src')).toBe(oldSrc);
+    img.dispatchEvent(new Event('error', { bubbles: false }));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    // jsdom/fake-indexeddb degrades stored Blob bytes, so byte-level repair is
+    // asserted in the real Chromium harness; here we assert the self-heal path
+    // refreshes the blob URL and clears the broken marker on load.
+    expect(img.getAttribute('src')).not.toBe(oldSrc);
+    img.dispatchEvent(new Event('load', { bubbles: false }));
+    expect(container.querySelector('.visual-embed-wrapper')?.classList.contains('visual-broken')).toBe(false);
+    detach();
+    container.remove();
+  });
+
   it('never stores an XML-broken SVG as an <img>: falls back to inline HTML simulation', async () => {
     const malformed = '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"></svg>';
     expect(normalizeSvgDocument(malformed)).toBeNull();

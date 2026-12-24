@@ -1,3 +1,5 @@
+import { repairVisualAsset } from './visualsStore';
+
 /**
  * Capture-phase load/error handling for previewed visual embeds.
  *
@@ -7,14 +9,33 @@
  *  - A successful load ALWAYS clears `.visual-broken`; without this, React
  *    reusing the wrapper DOM node after hydration kept showing the old error
  *    message even though valid visual bytes had loaded.
+ *
+ * A real `blob:` decode failure also triggers a one-shot self-heal: legacy
+ * visuals with a wrong SVG `xmlns` or invalid XML are repaired under the same
+ * content-addressed ID and their `<img>` is refreshed in place, so notes that
+ * were already saved with broken bytes recover automatically.
  */
 export function attachVisualStatusHandlers(container: HTMLElement): () => void {
+  const attempted = new Set<string>();
   const onMediaError = (e: Event) => {
     const img = e.target as HTMLImageElement | null;
     const wrapper = img?.closest?.('.visual-embed-wrapper');
     if (!wrapper) return;
-    if (/^blob:/i.test(img.getAttribute('src') || '')) wrapper.classList.add('visual-broken');
-    else wrapper.classList.remove('visual-broken');
+    if (!/^blob:/i.test(img.getAttribute('src') || '')) {
+      wrapper.classList.remove('visual-broken');
+      return;
+    }
+    wrapper.classList.add('visual-broken');
+    const id = (wrapper.getAttribute('data-visual-id') || '').toLowerCase();
+    if (!id || attempted.has(id)) return;
+    attempted.add(id);
+    void repairVisualAsset(id).then(url => {
+      if (!url) return;
+      const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+      container.querySelectorAll(`.visual-embed-wrapper[data-visual-id="${escaped}"] img`).forEach(node => {
+        if ((node as HTMLImageElement).getAttribute('src') !== url) (node as HTMLImageElement).src = url;
+      });
+    }).catch(() => undefined);
   };
   const onMediaLoad = (e: Event) => {
     const img = e.target as HTMLImageElement | null;

@@ -385,6 +385,42 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
   return resolving.get(key)!;
 }
 
+/**
+ * Self-heal a stored visual whose <img> failed to decode (for example a legacy
+ * SVG with a wrong `xmlns` such as `http://w3.org`). Repairs the bytes, stores
+ * them under the SAME content-addressed ID, mints a fresh URL and notifies the
+ * UI so already-rendered wrappers recover without re-inserting the visual.
+ */
+export async function repairVisualAsset(id: string): Promise<string> {
+  const key = String(id || '').toLowerCase();
+  if (!isVisualId(key)) return '';
+  let record = await getLocalVisualRecord(key);
+  if (!record) {
+    await loadVisual(key).catch(() => null);
+    record = await getLocalVisualRecord(key);
+  }
+  if (!record) return '';
+  const repaired = await repairVisualBlob(record.blob, record.mime).catch(() => null);
+  if (!repaired) return resolved.get(key)?.url || '';
+  if (repaired.blob === record.blob && repaired.mime === record.mime) return resolved.get(key)?.url || '';
+  await registerLocalVisualAs(key, repaired.blob, {
+    kind: repaired.kind, mime: repaired.mime, sourceKind: repaired.sourceKind,
+    title: record.title, filename: record.filename, sourceText: record.sourceText,
+  });
+  const previous = resolved.get(key);
+  const meta: VisualMeta = {
+    url: URL.createObjectURL(repaired.blob),
+    kind: repaired.kind, mime: repaired.mime, sourceKind: repaired.sourceKind, title: record.title,
+  };
+  cacheResolved(key, meta, repaired.blob);
+  resolving.delete(key);
+  if (previous && previous.url !== meta.url) {
+    try { URL.revokeObjectURL(previous.url); } catch { /* noop */ }
+  }
+  notify();
+  return meta.url;
+}
+
 /** Pull every visual referenced by content into the resolution cache. */
 export async function hydrateVisuals(content: string): Promise<void> {
   await Promise.all(getVisualReferences(content).map(id => loadVisual(id).catch(() => null)));

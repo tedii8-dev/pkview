@@ -212,22 +212,45 @@ export function normalizeSvgDocument(source: string): string | null {
   text = text.replace(/&([A-Za-z][A-Za-z0-9]+);/g, (match, name: string) => htmlEntities[name] || match);
   // Escape bare ampersands that are not valid XML entity references.
   text = text.replace(/&(?!(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);)/g, '&amp;');
-  // A standalone SVG image needs the SVG namespace on its root element.
+  // A standalone SVG image MUST declare the SVG namespace on its root element.
+  // Some generators emit a wrong `xmlns` (e.g. `http://w3.org` instead of
+  // `http://www.w3.org/2000/svg`). XML parses cleanly with the wrong namespace,
+  // so no parsererror is raised — but browsers refuse to decode the blob in
+  // <img>, producing "Visual file could not be displayed". Repair both missing
+  // and wrong namespaces and verify namespaceURI, not just attribute presence.
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   const rootTag = text.match(/<svg\b[^>]*>/i)?.[0];
-  if (rootTag && !/xmlns\s*=/i.test(rootTag)) {
-    text = text.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  if (rootTag) {
+    const nsAttr = rootTag.match(/\bxmlns\s*=\s*(["'])([\s\S]*?)\1/i);
+    if (!nsAttr) text = text.replace(/<svg\b/i, `<svg xmlns="${SVG_NS}"`);
+    else if (nsAttr[2].trim() !== SVG_NS) {
+      text = text.replace(/(\bxmlns\s*=\s*)(["'])[\s\S]*?\2/i, `$1"${SVG_NS}"`);
+    }
   }
   if (typeof DOMParser !== 'undefined') {
     try {
       const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
       const root = doc.documentElement;
       if (!root || root.localName.toLowerCase() !== 'svg' || doc.getElementsByTagName('parsererror').length) return null;
-      if (!root.getAttribute('xmlns')) return null;
+      if (root.getAttribute('xmlns') !== SVG_NS) return null;
+      if (root.namespaceURI && root.namespaceURI !== SVG_NS) return null;
     } catch {
       return null;
     }
   }
   return text;
+}
+
+/** Read a Blob as text across browser realms and jsdom/Node test shims. */
+async function readBlobText(blob: Blob): Promise<string> {
+  if (typeof blob?.text === 'function') return blob.text();
+  if (typeof Response !== 'undefined') return new Response(blob as BodyInit).text();
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(blob);
+  });
 }
 
 /** Deterministic, content-preserving repair for an SVG visual blob. */
@@ -236,7 +259,7 @@ export async function repairVisualBlob(
   mime: string,
 ): Promise<{ blob: Blob; mime: string; kind: VisualKind; sourceKind: VisualSourceKind; ext: string } | null> {
   if (mime !== 'image/svg+xml') return null;
-  const source = await blob.text().catch(() => '');
+  const source = await readBlobText(blob).catch(() => '');
   const normalized = normalizeSvgDocument(source);
   if (normalized !== null) {
     if (normalized === source) return null;
