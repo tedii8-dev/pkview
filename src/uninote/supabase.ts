@@ -428,30 +428,45 @@ export const deleteNote = async (userId: string, noteId: string): Promise<void> 
 export const getNote = async (userId: string, noteId: string): Promise<Note | null> =>
   (await getAllNotes(userId)).find(note => note.id === noteId) || null;
 
-/** Polling-based cross-device refresh; avoids requiring Realtime publication setup. */
-function pollSubscription(load: () => Promise<void>, callback: () => void, label: string): () => void {
+/** Supabase Realtime with an automatic polling fallback for restricted networks. */
+function subscribeTable(
+  uid: string, table: 'folders' | 'notes', load: () => Promise<void>, callback: () => void,
+): () => void {
   let alive = true;
   let busy = false;
-  const tick = () => {
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const refresh = () => {
     if (!alive || busy || typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     busy = true;
     void load().then(() => { if (alive) callback(); }).catch(() => undefined)
       .finally(() => { busy = false; });
   };
-  const timer = setInterval(tick, 8000);
-  if (typeof window !== 'undefined') window.addEventListener('focus', tick);
+  const startPolling = () => { if (alive && !timer) timer = setInterval(refresh, 20000); };
+  const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
+  let channel: any = null;
+  try {
+    channel = getSupabase().channel(`pk-${uid}-${table}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table, filter: `user_id=eq.${uid}` }, refresh)
+      .subscribe((status: string) => {
+        if (status === 'SUBSCRIBED') stopPolling();
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') startPolling();
+      });
+  } catch { /* Realtime unavailable: polling below covers updates. */ }
+  startPolling();
+  if (typeof window !== 'undefined') window.addEventListener('focus', refresh);
   return () => {
     alive = false;
-    clearInterval(timer);
-    if (typeof window !== 'undefined') window.removeEventListener('focus', tick);
+    stopPolling();
+    if (channel) { try { void getSupabase().removeChannel(channel); } catch { /* noop */ } }
+    if (typeof window !== 'undefined') window.removeEventListener('focus', refresh);
   };
 }
 
 export const subscribeFolders = (userId: string, callback: (folders: Folder[]) => void): (() => void) =>
-  pollSubscription(async () => { await getAllFolders(userId); }, () => callback(loadGuestFolders(userId)), 'folders');
+  subscribeTable(userId, 'folders', async () => { await getAllFolders(userId); }, () => callback(loadGuestFolders(userId)));
 
 export const subscribeNotes = (userId: string, callback: (notes: Note[]) => void): (() => void) =>
-  pollSubscription(async () => { await getAllNotes(userId); }, () => callback(loadGuestNotes(userId)), 'notes');
+  subscribeTable(userId, 'notes', async () => { await getAllNotes(userId); }, () => callback(loadGuestNotes(userId)));
 
 /* ------------------- Private Storage + media index ------------------- */
 

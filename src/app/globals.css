@@ -1,25 +1,26 @@
 @import "tailwindcss";
 
-/* Google Sans (Product Sans metrics) — bundled locally so it works offline
-   and in the PWA precache. Google Sans is not served by Google Fonts. */
+/* UI sans stack: Product Sans / Google Sans are proprietary and not served by
+   Google Fonts, so the equivalent weights point at the bundled OFL Lexend
+   files — no missing font requests, fully offline/PWA-safe. */
 @font-face {
   font-family: 'Google Sans';
-  src: url('/fonts/ProductSans-Light.woff2') format('woff2');
+  src: url('/fonts/Lexend-Regular.woff2') format('woff2');
   font-weight: 300; font-style: normal; font-display: swap;
 }
 @font-face {
   font-family: 'Google Sans';
-  src: url('/fonts/ProductSans-Regular.woff2') format('woff2');
+  src: url('/fonts/Lexend-Regular.woff2') format('woff2');
   font-weight: 400; font-style: normal; font-display: swap;
 }
 @font-face {
   font-family: 'Google Sans';
-  src: url('/fonts/ProductSans-Medium.woff2') format('woff2');
+  src: url('/fonts/Lexend-Medium.woff2') format('woff2');
   font-weight: 500; font-style: normal; font-display: swap;
 }
 @font-face {
   font-family: 'Google Sans';
-  src: url('/fonts/ProductSans-Bold.woff2') format('woff2');
+  src: url('/fonts/Lexend-Bold.woff2') format('woff2');
   font-weight: 700; font-style: normal; font-display: swap;
 }
 
