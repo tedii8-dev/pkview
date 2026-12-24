@@ -41,7 +41,7 @@ import {
   Cloud, CloudOff, Undo, Redo, CloudUpload, Highlighter, Underline,
   Youtube, Play, CheckCircle2, AlertCircle, Search, ChevronUp, ChevronDown, SlidersHorizontal,
   Sparkles, BookOpen, List, Hash, Copy, FileDown, RotateCcw, Share2, Palette, Clock,
-  Layers, Pencil, Braces, MonitorPlay, Package
+  Layers, Pencil, Braces, MonitorPlay, Package, Code
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import { StorageMeter } from './components/StoragePanel';
@@ -2073,22 +2073,18 @@ export default function App() {
                   {/* ROOT / HOME VIEW */}
                   {path.length === 0 && (
                     <>
-                      {/* Elevated Hero Section with sleek clean white border */}
-                      <div className="relative overflow-hidden rounded-3xl p-8 sm:p-12 mb-8 bg-surface/95 border-2 border-white/30 hover:border-white/40 shadow-[0_0_35px_rgba(255,255,255,0.06),0_20px_50px_rgba(0,0,0,0.5)] backdrop-blur-xl transition-all">
-                        {/* Ambient subtle radial highlight */}
-                        <div className="absolute -top-24 right-0 w-[420px] h-[300px] bg-white/[0.04] blur-[120px] rounded-full pointer-events-none" />
-                        <div className="absolute -bottom-24 left-0 w-[300px] h-[200px] bg-white/[0.02] blur-[100px] rounded-full pointer-events-none" />
-
-                        <div className="relative z-10 max-w-2xl">
-                          <div className="text-xs font-bold uppercase tracking-[0.2em] text-accent mb-4">
-                            ACADEMIC KNOWLEDGE BASE &amp; RESEARCH
+                      {/* Hero — minimal */}
+                      <div className="relative rounded-3xl px-6 py-10 sm:px-10 sm:py-12 mb-8 bg-white/[0.02] border border-white/10">
+                        <div className="max-w-2xl">
+                          <div className="text-[11px] font-bold uppercase tracking-[0.22em] text-accent mb-4">
+                            Academic knowledge base &amp; research
                           </div>
 
-                          <h1 className="font-hero text-6xl sm:text-8xl font-normal uppercase text-text leading-[0.98] mb-5">
+                          <h1 className="text-5xl sm:text-7xl font-bold tracking-tight text-text leading-[1.02] mb-4">
                             Pk<span className="text-accent">-</span>Note
                           </h1>
 
-                          <p className="text-muted text-base sm:text-lg md:text-xl font-normal leading-relaxed mb-8 max-w-xl">
+                          <p className="text-muted text-base sm:text-lg font-normal leading-relaxed mb-7 max-w-xl">
                             A distraction-free thinking environment built for mathematical research, lecture notebooks, and organized thought.
                           </p>
 
@@ -2115,19 +2111,6 @@ export default function App() {
                             </button>
                           </div>
 
-                          {/* Bento tiles — live vault counts */}
-                          <div className="grid grid-cols-3 gap-3 mt-8 max-w-xl" aria-label="Vault summary">
-                            {[
-                              { label: 'Notes', value: allVaultNotes.length },
-                              { label: 'Folders', value: allFolders.length },
-                              { label: 'Sections', value: allVaultNotes.reduce((sum, n) => sum + (n.sections?.length || 0), 0) },
-                            ].map(tile => (
-                              <div key={tile.label} className="pk-bento-tile rounded-2xl px-4 py-3">
-                                <div className="font-hero text-2xl sm:text-3xl text-text leading-none">{tile.value}</div>
-                                <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-text/50 mt-1.5">{tile.label}</div>
-                              </div>
-                            ))}
-                          </div>
                         </div>
                       </div>
 
@@ -4779,6 +4762,16 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 >
                   <Trash2 className="w-3.5 h-3.5" /> Remove
                 </button>
+                {activeMediaOverlay.mediaType === 'visual' && (
+                  <button
+                    type="button"
+                    onClick={() => setViewingVisualId(activeMediaOverlay.identifier)}
+                    className="text-xs flex items-center gap-1.5 py-1.5 px-3 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] text-neutral-900 font-bold hover:from-white hover:to-[#dde2ea] transition-all shadow-md shadow-black/30 min-h-[36px]"
+                    title="Open the full-screen visual viewer"
+                  >
+                    <Code className="w-3.5 h-3.5" strokeWidth={2.75} /> Open Visual
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleCloseMediaOverlay}
@@ -4830,8 +4823,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 <div className="flex items-center gap-1 border-r border-white/10 px-2">
                   {(isTargetingMedia || activeEditorMedia) && (
                     <span className="inline-flex items-center gap-1 text-[11px] font-bold text-accent bg-accent/20 border border-accent/40 px-2 py-1 rounded-xl mr-1">
-                      {activeEditorMedia?.type === 'video' ? <Youtube className="w-3.5 h-3.5 text-red-400" /> : <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />}
-                      <span className="hidden sm:inline">Media</span>
+                      {activeEditorMedia?.type === 'video' ? <Youtube className="w-3.5 h-3.5 text-red-400" /> : activeEditorMedia?.type === 'visual' ? <Code className="w-3.5 h-3.5 text-neutral-900" /> : <ImageIcon className="w-3.5 h-3.5 text-emerald-400" />}
+                      <span className="hidden sm:inline">{activeEditorMedia?.type === 'visual' ? 'Visual' : 'Media'}</span>
                     </span>
                   )}
                   <button
@@ -4973,6 +4966,25 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                   >
                     <Youtube size={20} strokeWidth={2.5} />
                   </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      if (textareaRef.current) {
+                        lastEditorCursorRef.current = {
+                          start: getEditorSelection().start,
+                          end: getEditorSelection().end
+                        };
+                      }
+                    }}
+                    onClick={() => { pendingVisualAnchorRef.current = captureInsertion(); setIsVisualModalOpen(true); }}
+                    className="relative h-10 min-w-[46px] px-2 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] hover:from-white hover:to-[#dde2ea] text-neutral-900 border border-white/50 shadow-md shadow-black/40 flex flex-col items-center justify-center gap-0 transition-all active:scale-95"
+                    title="Insert Visual (Code Simulation or Diagram)"
+                    aria-label="Insert visual"
+                  >
+                    <Code size={18} strokeWidth={2.75} />
+                    <span className="text-[8px] font-black leading-none tracking-[0.18em] mt-0.5">VS</span>
+                  </button>
                 </div>
               </div>
 
@@ -5037,10 +5049,12 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                       <div className="flex items-center gap-1.5 font-bold text-text truncate">
                         {activeEditorMedia?.type === 'video' ? (
                           <Youtube className="w-4 h-4 text-red-400 shrink-0" />
+                        ) : activeEditorMedia?.type === 'visual' ? (
+                          <Code className="w-4 h-4 text-[#d7dbe2] shrink-0" />
                         ) : (
                           <ImageIcon className="w-4 h-4 text-emerald-400 shrink-0" />
                         )}
-                        <span>{activeEditorMedia?.type === 'video' ? 'Video Layout' : 'Image Layout'}:</span>
+                        <span>{activeEditorMedia?.type === 'video' ? 'Video Layout' : activeEditorMedia?.type === 'visual' ? 'Visual Layout' : 'Image Layout'}:</span>
                       </div>
                       <span className="text-text/60 font-medium">
                         <span className="capitalize text-accent font-semibold">{activeAlign}</span> • <span className="capitalize text-accent font-semibold">{activeSize}</span> ({activeSize === 'small' ? '35%' : activeSize === 'medium' ? '65%' : activeSize === 'large' ? '85%' : '100%'})

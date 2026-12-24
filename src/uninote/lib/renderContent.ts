@@ -46,7 +46,6 @@ export const renderContent = (text: string) => {
     const getPlaceholder = () => `MATHTOKENX${mathBlocks.length}X`;
     const getYouTubePlaceholder = () => `YOUTUBETOKENX${youtubeBlocks.length}X`;
     const getImagePlaceholder = () => `IMAGETOKENX${imageBlocks.length}X`;
-    const getVisualPlaceholder = () => `VISUALTOKENX${visualBlocks.length}X`;
 
 
     // Step 0: Extract VS visual markers ([pk-visual](visual_…) @@align-size@@).

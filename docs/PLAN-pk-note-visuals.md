@@ -536,3 +536,16 @@ Bugs found & fixed during the score loop: visual placeholder off-by-one (token i
 Score deductions from 20 (−1.0): −0.3 wheel-zoom/pan over the simulation iframe itself (inherent to cross-document iframes; toolbar buttons + keyboard cover it, diagrams pan fully) · −0.2 pack planning registers visual blobs before the note commit (idempotent/content-addressed, mirrors upstream media import; orphans are harmless) · −0.2 markers inside fenced-code *examples* render live (inherited pre-marked extraction pattern shared with images/YouTube) · −0.3 test-environment Blob/FileReader realm gaps needed shims (production browsers unaffected; the production encoder was hardened regardless).
 
 **Final: 19.0/20** — meets the ≥19 delivery gate. Phase A2 (multi-file simulation folders) and Phase B (Supabase accounts) remain as planned in §9/§11.
+
+## 14. Errata & hero update (2026-12-24, user-reported)
+
+The VS toolbar button was missing in the §13 build: an earlier patch script
+threw on a later assertion *before writing the file*, silently discarding the
+toolbar-button and editor-badge edits (the modal, viewer, and stores were
+unaffected and all tests still passed because they tested the libraries, not
+the toolbar JSX). Restored and grep-verified in the bundle: silver `</>`
+button (lucide `Code` + VS micro-label) directly beside Image/YouTube with
+the same cursor-anchor idiom; visual variants added to both editor layout
+bars and the preview overlay ("Open Visual"). Hero simplified to a minimal
+hairline card with a bold Lexend headline; the Notes/Folders/Sections count
+tiles were removed per user request.
