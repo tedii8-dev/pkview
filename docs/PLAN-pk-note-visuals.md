@@ -465,12 +465,11 @@ is ever required.
 - **Deployment plumbing:** Vercel project **`pk-note`** created (this reserves the
   `pk-note.vercel.app` production domain), with `NEXT_PUBLIC_SUPABASE_URL` + publishable key
   env vars set (ready for Phase B; the app remains fully functional offline/local-first today,
-  exactly as designed upstream). **One manual step remains:** the Vercel account has no GitHub
-  "Login Connection", so the first deployment (`dpl_62ZuvxeJGbALEaG9QLZdMZgWV41i`) failed with
-  `git_info_fail` before building. Connect the `tedii8-dev` GitHub account once in
-  vercel.com → Settings → Git, link project `pk-note` to `tedii8-dev/pkview`, and redeploys
-  (including from this branch) work immediately. The exact commit builds cleanly — verified
-  locally with `next build` + `next start` smoke tests (§10).
+  exactly as designed upstream). **Live:** after the GitHub Login Connection was added, deployment
+  `dpl_CsxGZ8VsWRV7FxWmfnTiyAeDRbbw` (commit `f08ff34`) reached READY and `pk-note.vercel.app`
+  was assigned; `GET /api/health` returns `{"ok":true,"storage":"browser-local"}` in production.
+  (The first attempt, `dpl_62ZuvxeJGbALEaG9QLZdMZgWV41i`, failed with `git_info_fail` before the
+  connection existed.)
 - Final scan: typecheck/build re-run, user-facing "Uni.Note" grep, secrets check (§10 results).
 
 ## 10. Verification of this pass
@@ -500,9 +499,8 @@ Results of the final scan (run before this commit):
    body + bento vault tiles on dark × silver stands as implemented.
 3. **Accounts:** go **Supabase (Phase B)** — guest/local mode until the Supabase
    Auth/Postgres/Storage migration ships as its own tested release; no new Firebase project.
-4. **Vercel:** project `pk-note` + env vars are ready; owner will add the one-time
-   GitHub Login Connection (Vercel → Settings → Git) and link `tedii8-dev/pkview`,
-   after which redeploys to `pk-note.vercel.app` proceed from this branch.
+4. **Vercel:** GitHub Login Connection added by owner; project `pk-note` is **live at
+   https://pk-note.vercel.app** (deployment `dpl_CsxGZ8VsWRV7FxWmfnTiyAeDRbbw`, READY).
 
 ## 12. Decisions needed from you before Phase A starts
 
