@@ -1,7 +1,7 @@
 /**
  * Pk-Note cloud backend — Supabase (Postgres + Auth + private Storage).
  *
- * Implements the same exported surface that `firebase.ts` provided so the
+ * Implements the same exported surface that the legacy cloud adapter provided so the
  * editor, preview and local vault need no changes. Row Level Security scopes
  * every table and every `vault-media` object to `auth.uid()`; the client only
  * holds the public publishable key.
