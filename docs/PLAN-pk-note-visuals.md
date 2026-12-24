@@ -492,14 +492,21 @@ Results of the final scan (run before this commit):
   service-role key was never written to the repo (only the public publishable key goes to
   Vercel env vars, which is what publishable keys are for).
 
-## 11. Decisions needed from you before Phase A starts
+## 11. Decisions recorded (2026-12-24)
 
-1. **Multi-file simulations:** is single-file HTML (assistant inlines CSS/JS) an acceptable
-   contract for your coding assistant, or do your sims arrive as folders (`index.html` +
-   sibling `.js/.css`)? Single-file ships in Phase A; folders add the Phase A2 virtual-FS work.
-2. **"Bento":** layout tiles (implemented) or a specific font family you have in mind?
-3. **Accounts:** register your own Firebase project for Google sign-in now, or skip straight
-   to the Supabase phase (recommended — your `uni-note` Supabase project is already schema-ready)?
+1. **Simulations:** mostly single-file — ship **single-file HTML in Phase A**, add
+   multi-file folder support in **Phase A2** (§5–§8 unchanged; R12 mitigation stands).
+2. **"Bento":** confirmed as the **bento layout/tiles** reading — Impact hero + Lexend
+   body + bento vault tiles on dark × silver stands as implemented.
+3. **Accounts:** go **Supabase (Phase B)** — guest/local mode until the Supabase
+   Auth/Postgres/Storage migration ships as its own tested release; no new Firebase project.
+4. **Vercel:** project `pk-note` + env vars are ready; owner will add the one-time
+   GitHub Login Connection (Vercel → Settings → Git) and link `tedii8-dev/pkview`,
+   after which redeploys to `pk-note.vercel.app` proceed from this branch.
 
-On your go-ahead, Phase A (§8) starts on this branch, with the §6 test matrix run before it
-comes back to you.
+## 12. Decisions needed from you before Phase A starts
+
+All three original questions are answered in §11. Remaining gate: your explicit go-ahead
+to start Phase A (§8) on this branch — implementation then proceeds in the §8 order
+(visuals store → parsers/sanitizer → viewer → insert UI → pack import → backup v3),
+with the §6 test matrix run before Phase A comes back to you for review.
