@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Pendulum simulator (example)</title>
+<style>body{font-family:system-ui,sans-serif;background:#101014;color:#fff;margin:16px}
+input[type=range]{width:220px}canvas{background:#151518;border:1px solid #33343b;border-radius:12px}</style>
+</head><body>
+<h3>Pendulum simulator (example pack)</h3>
+<label>Length L: <input id="L" type="range" min="0.3" max="2" step="0.05" value="1"> <span id="Lv"></span> m</label>
+<canvas id="c" width="640" height="320"></canvas>
+<script>
+const c=document.getElementById('c').getContext('2d'), L=document.getElementById('L');
+let th=0.9, w=0, t0=performance.now();
+function step(now){ const dt=Math.min(0.033,(now-t0)/1000); t0=now;
+  const g=9.81, len=parseFloat(L.value);
+  w += -(g/len)*Math.sin(th)*dt; th += w*dt;
+  document.getElementById('Lv').textContent=len.toFixed(2);
+  c.clearRect(0,0,640,320);
+  const px=320, py=30, bx=px+Math.sin(th)*len*130, by=py+Math.cos(th)*len*130;
+  c.strokeStyle='#d9dce1'; c.lineWidth=5; c.beginPath(); c.moveTo(120,30); c.lineTo(520,30); c.stroke();
+  c.lineWidth=2; c.beginPath(); c.moveTo(px,py); c.lineTo(bx,by); c.stroke();
+  c.fillStyle='#d9dce1'; c.beginPath(); c.arc(bx,by,16,0,7); c.fill();
+  requestAnimationFrame(step); }
+requestAnimationFrame(step);
+</script></body></html>
