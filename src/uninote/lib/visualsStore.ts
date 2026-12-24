@@ -65,6 +65,8 @@ export const setCloudVisualFetcher = (fetcher: CloudVisualFetcher | null) => {
   cloudVisualFetcher = fetcher;
 };
 
+export const isLocalVisualObjectUrl = (url: string): boolean =>
+  [...resolved.values()].some(meta => meta.url === url);
 export const subscribeVisuals = (listener: () => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
@@ -391,18 +393,21 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
  * them under the SAME content-addressed ID, mints a fresh URL and notifies the
  * UI so already-rendered wrappers recover without re-inserting the visual.
  */
-export async function repairVisualAsset(id: string): Promise<string> {
+export async function repairVisualAsset(id: string): Promise<{ url: string; html: boolean } | null> {
   const key = String(id || '').toLowerCase();
-  if (!isVisualId(key)) return '';
+  if (!isVisualId(key)) return null;
   let record = await getLocalVisualRecord(key);
   if (!record) {
     await loadVisual(key).catch(() => null);
     record = await getLocalVisualRecord(key);
   }
-  if (!record) return '';
+  if (!record) return null;
   const repaired = await repairVisualBlob(record.blob, record.mime).catch(() => null);
-  if (!repaired) return resolved.get(key)?.url || '';
-  if (repaired.blob === record.blob && repaired.mime === record.mime) return resolved.get(key)?.url || '';
+  const isHtml = repaired ? repaired.mime === 'text/html' : record.mime === 'text/html';
+  if (!repaired || repaired.blob === record.blob && repaired.mime === record.mime) {
+    const existing = resolved.get(key);
+    return existing ? { url: existing.url, html: isHtml } : null;
+  }
   await registerLocalVisualAs(key, repaired.blob, {
     kind: repaired.kind, mime: repaired.mime, sourceKind: repaired.sourceKind,
     title: record.title, filename: record.filename, sourceText: record.sourceText,
@@ -418,7 +423,7 @@ export async function repairVisualAsset(id: string): Promise<string> {
     try { URL.revokeObjectURL(previous.url); } catch { /* noop */ }
   }
   notify();
-  return meta.url;
+  return { url: meta.url, html: isHtml };
 }
 
 /** Pull every visual referenced by content into the resolution cache. */

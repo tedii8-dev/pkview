@@ -17,6 +17,8 @@
  * executed — they are inserted as fenced code blocks instead.
  */
 
+import { cleanVisualSource, type ScriptDiagnostic } from './codeHygiene';
+
 export type VisualKind = 'simulation' | 'diagram' | 'graph';
 export type VisualSourceKind = 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code';
 
@@ -257,7 +259,21 @@ async function readBlobText(blob: Blob): Promise<string> {
 export async function repairVisualBlob(
   blob: Blob,
   mime: string,
-): Promise<{ blob: Blob; mime: string; kind: VisualKind; sourceKind: VisualSourceKind; ext: string } | null> {
+): Promise<{ blob: Blob; mime: string; kind: VisualKind; sourceKind: VisualSourceKind; ext: string; diagnostics?: ScriptDiagnostic[] } | null> {
+  // Legacy HTML simulations saved before chat-artifact cleanup may carry
+  // "Use code with caution." or mangled template literals. Repair them on
+  // hydration too, so already-saved notes (including cloud ones) self-heal.
+  if (mime === 'text/html') {
+    const source = await readBlobText(blob).catch(() => '');
+    if (!source) return null;
+    const hygiene = cleanVisualSource(source);
+    if (hygiene.text === source) return null;
+    return {
+      blob: new Blob([injectVisualBridge(hygiene.text)], { type: 'text/html' }),
+      mime: 'text/html', kind: 'simulation', sourceKind: 'html', ext: 'html',
+      diagnostics: hygiene.diagnostics,
+    };
+  }
   if (mime !== 'image/svg+xml') return null;
   const source = await readBlobText(blob).catch(() => '');
   const normalized = normalizeSvgDocument(source);
@@ -377,17 +393,35 @@ function looksLikeJs(text: string): boolean {
  * both the message shape and `event.source` before acting.
  */
 const BRIDGE_SCRIPT = `<script>(function(){try{
+var mem={};var shim={getItem:function(k){return k in mem?mem[k]:null;},setItem:function(k,v){mem[k]=String(v);},removeItem:function(k){delete mem[k];},clear:function(){mem={};},key:function(i){var ks=Object.keys(mem);return i<ks.length?ks[i]:null;},get length(){return Object.keys(mem).length;}};
+try{Object.defineProperty(window,'localStorage',{value:shim,configurable:true});Object.defineProperty(window,'sessionStorage',{value:shim,configurable:true});}catch(e){}
+function report(m){try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:String(m||'').slice(0,400)},'*');}catch(_){}
+  try{if(document.getElementById('__pk-visual-error'))return;
+    var box=document.createElement('div');box.id='__pk-visual-error';
+    box.style.cssText='position:fixed;left:8px;right:8px;top:8px;z-index:2147483000;background:rgba(69,10,10,.94);color:#fecaca;border:1px solid rgba(248,113,113,.5);border-radius:10px;padding:8px 12px;font:12px/1.45 ui-monospace,monospace;box-shadow:0 8px 24px rgba(0,0,0,.45);display:flex;gap:8px;align-items:flex-start';
+    var text=document.createElement('span');text.style.flex='1';text.textContent='Simulation script error: '+String(m||'Unknown error').slice(0,400);
+    var close=document.createElement('button');close.type='button';close.textContent='×';close.setAttribute('aria-label','Dismiss error');close.style.cssText='background:none;border:0;color:#fecaca;font-size:16px;cursor:pointer;line-height:1';close.onclick=function(){box.remove();};
+    box.appendChild(text);box.appendChild(close);(document.body||document.documentElement).appendChild(box);
+  }catch(_){}}
+window.addEventListener('error',function(e){report((e.message||(e.error&&e.error.message)||'Unknown script error')+(e.lineno?' (line '+e.lineno+')':''));});
+window.addEventListener('unhandledrejection',function(e){report('Unhandled promise rejection: '+(e.reason&&e.reason.message||e.reason));});
 window.addEventListener('wheel',function(e){parent.postMessage({__pkVisualBridge:1,type:'wheel',deltaY:e.deltaY,ctrlKey:!!e.ctrlKey},'*')},{passive:true});
 window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBridge:1,type:'dblclick'},'*')});
 }catch(_){}})();<\/script>`;
 
 export function injectVisualBridge(html: string): string {
   if (html.includes('__pkVisualBridge')) return html;
-  const bodyClose = html.toLowerCase().lastIndexOf('</body>');
-  if (bodyClose >= 0) return html.slice(0, bodyClose) + BRIDGE_SCRIPT + html.slice(bodyClose);
-  const htmlClose = html.toLowerCase().lastIndexOf('</html>');
-  if (htmlClose >= 0) return html.slice(0, htmlClose) + BRIDGE_SCRIPT + html.slice(htmlClose);
-  return html + BRIDGE_SCRIPT;
+  const headOpen = html.match(/<head\b[^>]*>/i);
+  if (headOpen && headOpen.index !== undefined) {
+    const at = headOpen.index + headOpen[0].length;
+    return html.slice(0, at) + BRIDGE_SCRIPT + html.slice(at);
+  }
+  const htmlOpen = html.match(/<html\b[^>]*>/i);
+  if (htmlOpen && htmlOpen.index !== undefined) {
+    const at = htmlOpen.index + htmlOpen[0].length;
+    return `<head>${BRIDGE_SCRIPT}</head>` + html.slice(0, at) + html.slice(at);
+  }
+  return BRIDGE_SCRIPT + html;
 }
 
 /** Wrap an HTML fragment (no <html> shell) in a minimal runnable document. */
@@ -483,6 +517,8 @@ export interface PreparedVisual {
   language?: string;
   /** Original source text when the stored blob is a generated harness. */
   sourceText?: string;
+  /** Inline script diagnostics that survived syntax-verified cleanup. */
+  diagnostics?: ScriptDiagnostic[];
   title: string;
 }
 
@@ -526,6 +562,13 @@ export async function prepareVisualBlob(input: {
       ? byName
       : (text !== undefined ? detectVisualFromText(text) : byName));
   if (!classified) throw new Error('That file type is not supported as a visual. Use HTML, SVG, JS, CSS, JSON or an image.');
+  // Strip chat-UI contamination and apply syntax-verified repairs before any
+  // bytes are stored or hashed. A broken pasted script must never become a
+  // silently dead visual whose canvas stays blank.
+  const hygiene = text !== undefined && classified.runnable
+    ? cleanVisualSource(text, classified)
+    : null;
+  if (hygiene && text !== undefined) text = hygiene.text;
 
   const title = (input.title || '').trim() || titleFrom(filename, classified.sourceKind === 'code' ? 'Code' : 'Visual');
   const kind = (input.kindHint || classified.kind) as VisualKind;
@@ -554,7 +597,7 @@ export async function prepareVisualBlob(input: {
     if (normalized !== null) {
       return {
         blob: new Blob([normalized], { type: 'image/svg+xml' }),
-        kind, sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', sourceText: source, title,
+        kind, sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', sourceText: source, title, diagnostics: hygiene?.diagnostics,
       };
     }
     const doc = injectVisualBridge(wrapHtmlFragment(source));
@@ -566,16 +609,16 @@ export async function prepareVisualBlob(input: {
 
   if (classified.sourceKind === 'html') {
     const doc = injectVisualBridge(wrapHtmlFragment(source));
-    return { blob: new Blob([doc], { type: 'text/html' }), kind, sourceKind: 'html', mime: 'text/html', ext: 'html', title };
+    return { blob: new Blob([doc], { type: 'text/html' }), kind, sourceKind: 'html', mime: 'text/html', ext: 'html', title, diagnostics: hygiene?.diagnostics };
   }
   if (classified.sourceKind === 'js') {
-    return { blob: new Blob([injectVisualBridge(wrapJsAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'js', mime: 'text/html', ext: 'html', language: 'javascript', sourceText: source, title };
+    return { blob: new Blob([injectVisualBridge(wrapJsAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'js', mime: 'text/html', ext: 'html', language: 'javascript', sourceText: source, title, diagnostics: hygiene?.diagnostics };
   }
   if (classified.sourceKind === 'css') {
-    return { blob: new Blob([injectVisualBridge(wrapCssAsHtml(source, title))], { type: 'text/html' }), kind, sourceKind: 'css', mime: 'text/html', ext: 'html', language: 'css', sourceText: source, title };
+    return { blob: new Blob([injectVisualBridge(wrapCssAsHtml(source, title))], { type: 'text/html' }), kind, sourceKind: 'css', mime: 'text/html', ext: 'html', language: 'css', sourceText: source, title, diagnostics: hygiene?.diagnostics };
   }
   // json
-  return { blob: new Blob([injectVisualBridge(wrapJsonAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'json', mime: 'text/html', ext: 'html', language: 'json', sourceText: source, title };
+  return { blob: new Blob([injectVisualBridge(wrapJsonAsHtml(source))], { type: 'text/html' }), kind, sourceKind: 'json', mime: 'text/html', ext: 'html', language: 'json', sourceText: source, title, diagnostics: hygiene?.diagnostics };
 }
 
 /** Fence a code block safely (fence longer than any backtick run inside). */

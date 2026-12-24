@@ -35,6 +35,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   const [frameKey, setFrameKey] = useState(0);
   const [blobUrl, setBlobUrl] = useState('');
   const [frameState, setFrameState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const blobUrlRef = useRef('');
@@ -71,9 +72,11 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       if (iframeRef.current && e.source !== iframeRef.current.contentWindow) return;
-      const d = e.data as { __pkVisualBridge?: number; type?: string; deltaY?: number; ctrlKey?: boolean } | null;
+      const d = e.data as { __pkVisualBridge?: number; type?: string; deltaY?: number; ctrlKey?: boolean; message?: string } | null;
       if (!d || d.__pkVisualBridge !== 1) return;
-      if (d.type === 'wheel' && typeof d.deltaY === 'number') {
+      if (d.type === 'runtime-error' && typeof d.message === 'string') {
+        setRuntimeError(d.message);
+      } else if (d.type === 'wheel' && typeof d.deltaY === 'number') {
         const factor = d.ctrlKey ? (d.deltaY < 0 ? 1.12 : 1 / 1.12) : (d.deltaY < 0 ? 1.08 : 1 / 1.08);
         setScale(prev => Math.min(6, Math.max(0.25, prev * factor)));
       } else if (d.type === 'dblclick') {
@@ -198,7 +201,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                 <button type="button" className={toolBtn} onClick={() => setScale(s => clampScale(s * 1.25))} title="Zoom in" aria-label="Zoom in"><ZoomIn className="w-4.5 h-4.5" /></button>
                 <button type="button" className={cn(toolBtn, scale === 1 && 'text-accent')} onClick={resetView} title="Fit / reset view" aria-label="Fit or reset view"><RotateCcw className="w-4 h-4" /></button>
                 {isSimulation && (
-                  <button type="button" className={toolBtn} onClick={() => { setFrameState('loading'); setFrameKey(k => k + 1); }} title="Reload simulation" aria-label="Reload simulation"><RefreshCw className="w-4 h-4" /></button>
+                  <button type="button" className={toolBtn} onClick={() => { setFrameState('loading'); setRuntimeError(null); setFrameKey(k => k + 1); }} title="Reload simulation" aria-label="Reload simulation"><RefreshCw className="w-4 h-4" /></button>
                 )}
                 <button type="button" className={cn(toolBtn, showSource && 'bg-accent/20 text-accent')} onClick={() => void toggleSource()} title={showSource ? 'Back to visual' : 'View source code'} aria-label="Toggle source view">
                   {showSource ? <Eye className="w-4.5 h-4.5" /> : <Code className="w-4.5 h-4.5" />}
@@ -257,6 +260,13 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                       />
                     )}
                   </div>
+                  {runtimeError && (
+                    <div className="absolute left-4 right-4 bottom-4 z-20 flex items-center gap-3 rounded-xl bg-red-950/90 border border-red-400/40 px-3 py-2 text-xs text-red-200 shadow-lg">
+                      <span className="flex-1 min-w-0 truncate" title={runtimeError}>Simulation script error: {runtimeError}</span>
+                      <button type="button" className="shrink-0 underline hover:text-white" onClick={() => void toggleSource()}>View source</button>
+                      <button type="button" className="shrink-0 text-red-300 hover:text-white" onClick={() => setRuntimeError(null)} aria-label="Dismiss error">×</button>
+                    </div>
+                  )}
                   {isSimulation && frameState === 'loading' && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                       <p className="text-text/50 text-sm bg-black/60 border border-white/10 rounded-full px-4 py-2">Loading simulation…</p>

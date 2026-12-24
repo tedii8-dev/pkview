@@ -53,6 +53,7 @@ import { VisualViewer } from './components/VisualViewer';
 import { bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder } from './lib/visualBundle';
 import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
 import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf, normalizeSvgDocument, repairVisualBlob } from './lib/visualMarker';
+import { detectRunnableCodePaste, isZipBlob } from './lib/codeHygiene';
 import { planPackImport, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
 import { useVisualRevision } from './hooks/useVisualRevision';
 import JSZip from 'jszip';
@@ -4121,16 +4122,28 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   const handlePasteIntercept = async (event: ClipboardEvent) => {
     const pastedFiles = Array.from(event.clipboardData.items).map(item => item.getAsFile()).filter((f): f is File => Boolean(f));
     const imageFiles = pastedFiles.filter(f => f.type.startsWith('image/') && f.type !== 'image/svg+xml');
-    const visualFile = pastedFiles.find(f => {
-      if (imageFiles.includes(f)) return false;
+    const otherFiles = pastedFiles.filter(f => !imageFiles.includes(f));
+    const html = event.clipboardData.getData('text/html');
+    const plain = event.clipboardData.getData('text/plain');
+    // A full HTML/SVG/JS/CSS/JSON program pasted as plain text into the editor
+    // used to be stored as note markup; the sanitizer stripped <script>,
+    // <canvas> and <input>, leaving only a dead button and static readouts.
+    // Route runnable code into the visual vault instead.
+    const runnableCode = detectRunnableCodePaste(plain) || (!plain.trim() && detectRunnableCodePaste(html));
+    const namedVisualFile = otherFiles.find(f => {
       if (/\.zip$/i.test(f.name || '')) return true;
       const classified = classifyByName(f.name || '', f.type || '');
       return Boolean(classified && (classified.runnable || classified.sourceKind === 'code'));
     });
-    const html = event.clipboardData.getData('text/html');
-    const plain = event.clipboardData.getData('text/plain');
-    if (!imageFiles.length && !visualFile && !html && !plain) return;
+    // otherFiles may contain a clipboard ZIP whose filename is empty and whose
+    // MIME is blank — read its magic bytes before deciding to bail out.
+    if (!imageFiles.length && !otherFiles.length && !runnableCode && !html && !plain) return;
+    // preventDefault must happen synchronously (before any await) so the
+    // browser cannot perform its own paste while ZIP magic bytes are read.
     event.preventDefault();
+    const zipFlags = await Promise.all(otherFiles.map(isZipBlob));
+    const zipFileIndex = zipFlags.findIndex(Boolean);
+    const visualFile = namedVisualFile || (zipFileIndex >= 0 ? otherFiles[zipFileIndex] : null);
     const anchor = captureInsertion();
     flushPendingContent();
     try {
@@ -4145,7 +4158,22 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
         }
         insertForSection(anchor, `\n${markers.join('\n\n')}\n`);
       } else if (visualFile) {
-        await insertVisualFileAtAnchor(anchor, visualFile);
+        const zipEntry = zipFileIndex >= 0 ? otherFiles[zipFileIndex] : null;
+        const target = zipEntry && (!zipEntry.name || !/\.zip$/i.test(zipEntry.name))
+          ? new File([zipEntry], 'pasted-simulation.zip', { type: 'application/zip' })
+          : (zipEntry || visualFile);
+        await insertVisualFileAtAnchor(anchor, target);
+      } else if (runnableCode) {
+        const source = detectRunnableCodePaste(plain) ? plain : html;
+        const prepared = await prepareVisualBlob({ text: source, title: 'Interactive simulation' });
+        const id = await registerPreparedVisual(prepared, 'pasted-visual');
+        if (!insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`)) {
+          showToast?.('That section no longer exists, so the visual was not inserted. It is saved in your visuals vault.', 'error');
+          return;
+        }
+        if (prepared.diagnostics?.length) {
+          showToast?.('Visual inserted, but its script has an error — click the gear to inspect source.', 'info');
+        }
       } else {
         // Syntax-highlighted code copied from an IDE/web page carries both a
         // <pre> HTML flavor and a clean plain-text flavor; keep the code exact.
@@ -4471,7 +4499,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     anchor: { sectionId: string; base: string; start: number; end: number },
     file: File,
   ): Promise<boolean> => {
-    if (/\.zip$/i.test(file.name || '')) {
+    if (await isZipBlob(file)) {
       const prepared = await bundleVisualZip(file);
       const id = await registerPreparedVisual(prepared, file.name);
       return insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
@@ -5673,6 +5701,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 onPaste={handlePasteIntercept}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={async event => {
+                  // Block the browser's default file navigation before any await.
+                  if (Array.from(event.dataTransfer.types || []).includes('Files')) event.preventDefault();
                   const dropped = await filesFromDataTransfer(event.dataTransfer);
                   if (!dropped.length) return;
                   if (looksLikeVisualFolder(dropped)) {
@@ -5687,11 +5717,10 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                     return;
                   }
                   const files = dropped.map(entry => entry.blob as File).filter(Boolean);
+                  const zipFlags = await Promise.all(files.map(isZipBlob));
                   const isClassicImage = (f: File) => f.type.startsWith('image/') && f.type !== 'image/svg+xml';
-                  const isVisualDrop = (f: File) => {
-                    const classified = classifyByName(f.name || '', f.type || '');
-                    return Boolean(classified || /\.zip$/i.test(f.name || ''));
-                  };
+                  const isVisualDrop = (f: File) =>
+                    zipFlags[files.indexOf(f)] || Boolean(classifyByName(f.name || '', f.type || ''));
                   if (!files.some(f => isClassicImage(f) || isVisualDrop(f))) return;
                   event.preventDefault(); event.stopPropagation();
                   const anchor = captureInsertion();
@@ -5704,7 +5733,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
                         markers.push(`![Dropped Image](${reference}) @@center:medium@@`);
                       } else if (isVisualDrop(file)) {
-                        if (/\.zip$/i.test(file.name || '')) {
+                        if (zipFlags[files.indexOf(file)] || /\.zip$/i.test(file.name || '')) {
                           const prepared = await bundleVisualZip(file);
                           const id = await registerPreparedVisual(prepared, file.name);
                           markers.push(buildVisualMarker(id, 'center', 'large'));
@@ -5717,6 +5746,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                             const prepared = await prepareVisualBlob({ file });
                             const id = await registerPreparedVisual(prepared, file.name || undefined);
                             markers.push(buildVisualMarker(id, 'center', 'large'));
+                            if (prepared.diagnostics?.length) showToast?.('Dropped visual has a script error — click its gear to inspect source.', 'info');
                           }
                         }
                       }

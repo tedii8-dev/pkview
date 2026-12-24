@@ -68,9 +68,19 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
     // jsdom/fake-indexeddb degrades stored Blob bytes, so byte-level repair is
     // asserted in the real Chromium harness; here we assert the self-heal path
     // refreshes the blob URL and clears the broken marker on load.
-    expect(img.getAttribute('src')).not.toBe(oldSrc);
-    img.dispatchEvent(new Event('load', { bubbles: false }));
-    expect(container.querySelector('.visual-embed-wrapper')?.classList.contains('visual-broken')).toBe(false);
+    const wrapper = container.querySelector('.visual-embed-wrapper');
+    // Either the repaired SVG gets a fresh blob URL in the <img>, or (when
+    // jsdom degrades stored bytes into an HTML fallback) the <img> is swapped
+    // for a sandboxed <iframe> inside the same wrapper.
+    const healedFrame = container.querySelector('.visual-embed-wrapper iframe') as HTMLIFrameElement | null;
+    if (healedFrame) {
+      expect(healedFrame.getAttribute('sandbox')).toBe('allow-scripts');
+      expect(healedFrame.getAttribute('src')).toMatch(/^blob:/);
+    } else {
+      expect(img.getAttribute('src')).not.toBe(oldSrc);
+      img.dispatchEvent(new Event('load', { bubbles: false }));
+    }
+    expect(wrapper?.classList.contains('visual-broken')).toBe(false);
     detach();
     container.remove();
   });

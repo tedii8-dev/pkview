@@ -1,4 +1,5 @@
 import { isLocalMediaObjectUrl } from '../utils/mediaStore';
+import { isLocalVisualObjectUrl } from './visualsStore';
 import DOMPurify from 'dompurify';
 import { isVisualId } from './visualMarker';
 
@@ -20,10 +21,10 @@ const attributes = [
 
 const isSafeUrl = (value: string, image = false): boolean => {
   if (/^[\u0000-\u0020]|[\u0000-\u001f\u007f]/.test(value)) return false;
-  if (image && isLocalMediaObjectUrl(value)) return true;
-  // Blob URLs are only mintable by same-origin script (which note HTML cannot run);
-  // visual iframes additionally require a valid data-visual-id in the hook below.
-  if (/^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(value)) return true;
+  if (image && (isLocalMediaObjectUrl(value) || isLocalVisualObjectUrl(value))) return true;
+  // Never accept arbitrary blob: URLs from note content. A top-level navigation
+  // to a same-origin blob executes with full origin privileges; only URLs this
+  // app minted for a known local image/visual may appear, and only in src.
   if (image && /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=]+$/i.test(value)) return true;
   // Relative paths, local media IDs, fragments, and explicit web links only.
   if (/^[a-z][a-z\d+.-]*:/i.test(value)) return /^https?:\/\//i.test(value);
@@ -55,7 +56,20 @@ DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
     data.keepAttr = /^(none|currentColor|#[a-f\d]{3,8})$/i.test(data.attrValue);
   }
   if (['src', 'href', 'data-raw-url'].includes(data.attrName)) {
-    data.keepAttr = isSafeUrl(data.attrValue, true);
+    const isBlob = /^blob:/i.test(data.attrValue);
+    // A visual iframe is vetted again in afterSanitizeAttributes (valid
+    // data-visual-id + blob URL => sandbox="allow-scripts" only). Note HTML
+    // can never mint blob URLs itself, so a blob src is either one of our
+    // vault URLs or an iframe that already carries a valid visual ID.
+    const isValidBlob = /^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(data.attrValue);
+    // Iframe src is finally vetted in afterSanitizeAttributes (valid
+    // data-visual-id + blob URL => sandbox="allow-scripts" only); any iframe
+    // without that exact shape is removed from the DOM.
+    const canUseBlob = data.attrName === 'src' && (
+      node.nodeName === 'IFRAME' && isValidBlob
+      || (node.nodeName === 'IMG' && (isLocalMediaObjectUrl(data.attrValue) || isLocalVisualObjectUrl(data.attrValue)))
+    );
+    data.keepAttr = isBlob ? canUseBlob : isSafeUrl(data.attrValue, data.attrName !== 'href');
   }
   if (data.attrName === 'data-align') data.keepAttr = /^(left|center|right)$/.test(data.attrValue);
   if (data.attrName === 'data-size') data.keepAttr = /^(small|medium|large|full)$/.test(data.attrValue);

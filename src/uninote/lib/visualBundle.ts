@@ -14,6 +14,7 @@
  */
 import JSZip from 'jszip';
 import { injectVisualBridge, MAX_VISUAL_BYTES, type PreparedVisual } from './visualMarker';
+import { cleanVisualSource } from './codeHygiene';
 
 export const BUNDLE_MAX_FILES = 100;
 const MAX_ENTRY_BYTES = 10 * 1024 * 1024;
@@ -79,8 +80,13 @@ async function readAsset(path: string, blob: Blob): Promise<Asset> {
   const asset: Asset = { path, lower: path.toLowerCase(), mime, bytes };
   if (TEXT_EXTS.has(ext) || mime.startsWith('text/') || mime === 'application/json') {
     asset.text = new TextDecoder().decode(bytes);
+    if (['js', 'mjs', 'css', 'json', 'html', 'htm'].includes(ext)) {
+      asset.text = cleanVisualSource(asset.text).text;
+    }
   }
-  asset.dataUrl = await toDataUrl(mime, bytes);
+  asset.dataUrl = asset.text !== undefined
+    ? await toDataUrl(mime, new TextEncoder().encode(asset.text))
+    : await toDataUrl(mime, bytes);
   return asset;
 }
 
@@ -225,11 +231,16 @@ window.__PK_VISUAL_ASSETS__=A;
 var origFetch=window.fetch&&window.fetch.bind(window);
 function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').toLowerCase();var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
 window.fetch=function(input,init){try{var url=typeof input==='string'?input:(input&&input.url)||'';if(!/^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url)){var r=assetResponse(url);if(r)return Promise.resolve(r);}}catch(e){}return origFetch?origFetch(input,init):Promise.reject(new Error('fetch unavailable'));};
-}catch(e){}})();<\\/script>`;
+}catch(e){}})();<\/script>`;
   const headClose = html.toLowerCase().indexOf('</head>');
   html = headClose >= 0
     ? html.slice(0, headClose) + prelude + html.slice(headClose)
     : prelude + html;
+
+  // External app.js files may carry chat-UI contamination or mangled template
+  // literals; clean and syntax-verify the inlined document as one unit.
+  const hygiene = cleanVisualSource(html);
+  html = hygiene.text;
 
   html = injectVisualBridge(html);
 
@@ -251,7 +262,9 @@ export async function bundleVisualZip(
   bytes: Uint8Array | Blob,
   title?: string,
 ): Promise<PreparedVisual> {
-  const zip = await JSZip.loadAsync(bytes as any);
+  let zip: JSZip;
+  try { zip = await JSZip.loadAsync(bytes as any); }
+  catch { throw new Error('That archive is not a readable ZIP file. Re-download or re-compress the simulation folder and try again.'); }
   const files: BundleFile[] = [];
   const entries = Object.values(zip.files).filter(entry => !entry.dir);
   if (entries.length > BUNDLE_MAX_FILES + 20) throw new Error(`Archive has too many files (${entries.length}).`);

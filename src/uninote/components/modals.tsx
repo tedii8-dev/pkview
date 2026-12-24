@@ -842,6 +842,7 @@ import {
   prepareVisualBlob, classifyByName, detectVisualFromText, extensionOf,
   stripMarkdownFence, type VisualKind,
 } from '../lib/visualMarker';
+import { cleanVisualSource, isZipBlob } from '../lib/codeHygiene';
 import {
   bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder,
   type BundleFile,
@@ -876,13 +877,18 @@ const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
   const [size, setSize] = useState<MediaSize>('large');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
   const fileClassified = selectedFile ? classifyByName(selectedFile.name, selectedFile.type) : null;
-  const pasteClassified = React.useMemo(
-    () => (codeText.trim() ? detectVisualFromText(codeText) : null),
+  const pastePreview = React.useMemo(
+    () => (codeText.trim() ? cleanVisualSource(codeText) : null),
     [codeText],
+  );
+  const pasteClassified = React.useMemo(
+    () => (pastePreview ? detectVisualFromText(pastePreview.text) : null),
+    [pastePreview],
   );
 
   const describe = (kind: string, runnable: boolean, language?: string) =>
@@ -893,15 +899,21 @@ const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
         : `Code (${language || 'text'}) — inserted as a code block (browsers cannot run it directly)`;
 
   const handleFile = (file: File) => {
-    setError(null);
+    setError(null); setNotice(null);
     if (file.size > 25 * 1024 * 1024) { setError('That file exceeds the 25 MB limit.'); return; }
-    setSelectedFile(file);
+    const namedZip = /\.zip$/i.test(file.name || '') || /zip|compressed/i.test(file.type || '');
+    void isZipBlob(file).then(zip => {
+      if (zip && !namedZip) setNotice('ZIP archive detected by its contents — it will be bundled as a simulation.');
+    }).catch(() => undefined);
+    setSelectedFile(namedZip && (!file.name || !/\.zip$/i.test(file.name))
+      ? new File([file], 'simulation.zip', { type: 'application/zip' })
+      : file);
     setSelectedFolder(null);
-    if (!title.trim()) setTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '));
+    if (!title.trim()) setTitle((file.name || 'Simulation').replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '));
   };
 
   const handleFolderFiles = (files: BundleFile[]) => {
-    setError(null);
+    setError(null); setNotice(null);
     if (!files.length) return;
     setSelectedFolder(files);
     setSelectedFile(null);
@@ -927,18 +939,19 @@ const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
 
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    setError(null);
+    setError(null); setNotice(null);
     setBusy(true);
     try {
       if (tab === 'paste') {
-        const raw = codeText;
-        const { text } = stripMarkdownFence(raw);
+        const hygiene = pastePreview || cleanVisualSource(codeText);
+        const text = hygiene.text;
         if (!text.trim()) return;
-        const classified = detectVisualFromText(raw);
+        if (hygiene.repaired) setNotice('Chat artifacts or broken syntax were cleaned before saving.');
+        const classified = detectVisualFromText(text);
         if (!classified.runnable) {
           const language = classified.language && classified.language !== 'text'
             ? classified.language
-            : (stripMarkdownFence(raw).language || 'text');
+            : (stripMarkdownFence(codeText).language || 'text');
           await finish({ type: 'code', code: text, language, title: title.trim() });
           return;
         }
@@ -948,6 +961,9 @@ const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
               : classified.sourceKind === 'js' ? 'JavaScript simulation'
                 : 'Interactive simulation';
         const prepared = await prepareVisualBlob({ text, title: title.trim() || defaultTitle });
+        if (prepared.diagnostics?.length) {
+          setNotice(`Script error near line ${prepared.diagnostics[0].line ?? '?'}: ${prepared.diagnostics[0].message}. Inserted with an error banner — use View source in the viewer to fix it.`);
+        }
         const id = await registerPreparedVisual(prepared, 'pasted-visual');
         await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
         return;
@@ -1102,8 +1118,13 @@ const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
                     spellCheck={false}
                   />
                   {pasteClassified && codeText.trim() && (
-                    <p className="text-[11px] text-violet-300/90 mt-1.5 flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Detected: {describe(pasteClassified.sourceKind, pasteClassified.runnable, pasteClassified.language)}</p>
+                    <p className="text-[11px] text-violet-300/90 mt-1.5 flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Detected: {describe(pasteClassified.sourceKind, pasteClassified.runnable, pasteClassified.language)}{pastePreview?.repaired ? ' · cleaned chat artifacts/syntax' : ''}</p>
                   )}
+                  {tab === 'paste' && pastePreview?.diagnostics?.length ? (
+                    <p className="text-[11px] text-amber-300/90 mt-1.5 leading-relaxed" role="status">
+                      Script error near line {pastePreview.diagnostics[0].line ?? '?'}: {pastePreview.diagnostics[0].message}. It will still be inserted with an error banner so you can inspect the source.
+                    </p>
+                  ) : null}
                 </div>
               )}
 
@@ -1145,6 +1166,10 @@ const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
 
               {activeClassified && !activeClassified.runnable && activeClassified.sourceKind === 'code' && (
                 <p className="text-[11px] text-text/45 leading-relaxed">Languages run only if the browser can run them (HTML/JS/CSS/SVG). Other code is inserted as a readable code block — nothing is executed.</p>
+              )}
+
+              {notice && (
+                <p className="text-[11px] text-amber-300/90 leading-relaxed bg-amber-500/10 border border-amber-400/20 rounded-xl px-3 py-2" role="status">{notice}</p>
               )}
 
               {error && (
