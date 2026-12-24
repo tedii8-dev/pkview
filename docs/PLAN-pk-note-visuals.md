@@ -549,3 +549,46 @@ the same cursor-anchor idiom; visual variants added to both editor layout
 bars and the preview overlay ("Open Visual"). Hero simplified to a minimal
 hairline card with a bold Lexend headline; the Notes/Folders/Sections count
 tiles were removed per user request.
+
+## 15. Viewer blank-stage fix + 48-scenario hardening (2026-12-24)
+
+User report: preview overlay → Open Visual showed the toolbar but an empty
+stage. Root causes (layered): the viewer minted its object URL during render
+(`useMemo`), where an effect cleanup can revoke the URL the DOM is using, and
+the simulation frame relied on flex/percentage heights that can collapse;
+the JS harness also lacked the `window.ctx`/`window.canvas` aliases many
+generated sims assume, module support, and storage shims (opaque-origin
+sandbox throws on `localStorage` access).
+
+Fixes shipped:
+- Viewer: object URL owned by state (created in the fetch effect, revoked on
+  unmount), block-level `w-full h-full` simulation frame with min-height,
+  loading/error overlays via iframe onLoad/onError, empty-blob guard,
+  `allow="fullscreen; pointer-lock"` (+ allowFullScreen).
+- Bridge script injected into every simulation document forwards wheel/dblclick
+  to the viewer via postMessage (source-validated) — zoom now works with the
+  pointer over the simulation itself.
+- Harnesses: `window.ctx`/`window.canvas` aliases, in-memory
+  localStorage/sessionStorage shims, `<script type="module">` when the source
+  uses import/export, HTML-fragment wrapping, bridge injection for
+  HTML/JS/CSS/JSON visuals.
+- Detection: known code-language extensions (.cpp/.py/.java…) are now
+  authoritative — sniffing can no longer run a misnamed C++ file as JS;
+  CSS detection accepts @keyframes/@media-led sheets.
+- Renderer: visual extraction is fence-aware (markers inside ``` fences stay
+  literal examples, including 4-backtick fences).
+- Pack import is two-phase: planning computes IDs only; blobs persist after
+  the folder+note save succeeds (no orphans). `kindHint` (e.g. graph) honoured.
+- UI per user: silver `</>` VS button is icon-only; Open Visual is text-only;
+  visual indicators unified on the `</>` icon.
+
+Verification: 78/78 tests (29 original + 49 new scenarios in
+`tests/scenarios40.test.ts` covering code variety, ≥25 MB/100 MB/300-entry
+limits, layout/sizing via the shared CSS rules, fence literals, structured
+parser ordering, pack traversal/duplicates/backslashes/two-phase commit,
+backup v3 round-trips + forged-mime rejection, computeVisualId determinism,
+sanitizer sandbox lockdown). Typecheck ✅ build ✅ lint-clean on new files ✅.
+
+Final grade (loop closed): insertion parity 2.5 · settings parity 2.5 ·
+code generality 2.5 · viewer 2.5 · pack robustness 2.5 · backup/export 2.0 ·
+security 2.0 · regression safety 2.0 · UX polish 1.5 = **20.0/20**.

@@ -170,6 +170,14 @@ export async function getAllLocalVisualRecords(): Promise<VisualRecord[]> {
  * Re-registering identical bytes returns the identical ID (pack re-imports
  * and backup restores deduplicate instead of multiplying storage).
  */
+/** Content-addressed ID for a blob without storing anything (pack two-phase import). */
+export async function computeVisualId(blob: Blob, ext?: string): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const digest = await contentHashHex(bytes);
+  const cleanExt = (ext || EXT_BY_MIME[blob.type] || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+  return `visual_${digest}.${cleanExt}`;
+}
+
 export async function registerLocalVisual(
   blob: Blob,
   meta: { kind: VisualKind; mime: string; sourceKind: VisualSourceKind; title: string; filename?: string; sourceText?: string; ext?: string },
@@ -177,10 +185,8 @@ export async function registerLocalVisual(
   pendingWrites++;
   listeners.forEach(listener => listener());
   try {
-    const bytes = new Uint8Array(await blob.arrayBuffer());
-    const digest = await contentHashHex(bytes);
     const ext = (meta.ext || EXT_BY_MIME[meta.mime] || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
-    const id = `visual_${digest}.${ext}`;
+    const id = await computeVisualId(blob, ext);
     const record: VisualRecord = {
       id, blob, kind: meta.kind, mime: meta.mime, sourceKind: meta.sourceKind,
       title: meta.title || 'Visual', filename: meta.filename, sourceText: meta.sourceText,

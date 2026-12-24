@@ -48,6 +48,15 @@ export const renderContent = (text: string) => {
     const getImagePlaceholder = () => `IMAGETOKENX${imageBlocks.length}X`;
 
 
+    // Fence-aware note: [pk-visual] markers shown inside ``` code fences are
+    // examples of the syntax, not live embeds — park fenced blocks aside
+    // during visual extraction and restore them right after.
+    const fenceBlocks: string[] = [];
+    processedText = processedText.replace(/(`{3,})[\s\S]*?\1/g, (match) => {
+      fenceBlocks.push(match);
+      return `\n\nFENCETOKENX${fenceBlocks.length - 1}X\n\n`;
+    });
+
     // Step 0: Extract VS visual markers ([pk-visual](visual_…) @@align-size@@).
     // Simulations render in a sandboxed iframe (sanitizer hook enforces
     // sandbox="allow-scripts" only); diagrams/graphs as inert <img> blobs.
@@ -80,6 +89,11 @@ export const renderContent = (text: string) => {
       const placeholder = `VISUALTOKENX${visualBlocks.length}X`;
       visualBlocks.push(embedHtml);
       return `\n\n${placeholder}\n\n`;
+    });
+
+    // Restore fenced blocks (visual markers inside them stay literal).
+    fenceBlocks.forEach((block, i) => {
+      processedText = processedText.replace(`FENCETOKENX${i}X`, () => block);
     });
 
     // Step 0: Extract YouTube video markers

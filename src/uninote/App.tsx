@@ -41,7 +41,7 @@ import {
   Cloud, CloudOff, Undo, Redo, CloudUpload, Highlighter, Underline,
   Youtube, Play, CheckCircle2, AlertCircle, Search, ChevronUp, ChevronDown, SlidersHorizontal,
   Sparkles, BookOpen, List, Hash, Copy, FileDown, RotateCcw, Share2, Palette, Clock,
-  Layers, Pencil, Braces, MonitorPlay, Package, Code
+  Layers, Pencil, MonitorPlay, Package, Code
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import { StorageMeter } from './components/StoragePanel';
@@ -1433,6 +1433,11 @@ export default function App() {
       const nextNotes = [plan.note, ...loadGuestNotes(uid)];
       const folderSaved = saveGuestFolders(nextFolders, uid);
       const notesSaved = saveGuestNotes(nextNotes, uid);
+      if (folderSaved && notesSaved) {
+        for (const pending of plan.pendingVisuals) {
+          await registerPreparedVisual(pending.prepared, pending.filename).catch(() => undefined);
+        }
+      }
       setAllFolders(nextFolders); setAllVaultNotes(nextNotes);
       if (plan.skipped.length) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
       const detail = plan.skipped.slice(0, 4).map(x => `${x.path.split('/').pop()} (${x.reason})`).join('; ');
@@ -4670,7 +4675,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
               <div className="flex items-center justify-between border-b border-white/10 pb-3">
                 <div className="flex items-center gap-2">
                   <div className={cn("w-8 h-8 rounded-xl flex items-center justify-center", activeMediaOverlay.mediaType === 'video' ? "bg-red-500/10 text-red-400" : activeMediaOverlay.mediaType === 'visual' ? "bg-violet-500/10 text-violet-400" : "bg-emerald-500/10 text-emerald-400")}>
-                    {activeMediaOverlay.mediaType === 'video' ? <Youtube className="w-4 h-4" /> : activeMediaOverlay.mediaType === 'visual' ? <Braces className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
+                    {activeMediaOverlay.mediaType === 'video' ? <Youtube className="w-4 h-4" /> : activeMediaOverlay.mediaType === 'visual' ? <Code className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
                   </div>
                   <div>
                     <h4 className="text-sm font-bold text-text">
@@ -4769,7 +4774,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                     className="text-xs flex items-center gap-1.5 py-1.5 px-3 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] text-neutral-900 font-bold hover:from-white hover:to-[#dde2ea] transition-all shadow-md shadow-black/30 min-h-[36px]"
                     title="Open the full-screen visual viewer"
                   >
-                    <Code className="w-3.5 h-3.5" strokeWidth={2.75} /> Open Visual
+                    Open Visual
                   </button>
                 )}
                 <button
@@ -4978,12 +4983,11 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                       }
                     }}
                     onClick={() => { pendingVisualAnchorRef.current = captureInsertion(); setIsVisualModalOpen(true); }}
-                    className="relative h-10 min-w-[46px] px-2 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] hover:from-white hover:to-[#dde2ea] text-neutral-900 border border-white/50 shadow-md shadow-black/40 flex flex-col items-center justify-center gap-0 transition-all active:scale-95"
+                    className="relative h-10 min-w-[44px] px-2.5 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] hover:from-white hover:to-[#dde2ea] text-neutral-900 border border-white/50 shadow-md shadow-black/40 flex items-center justify-center transition-all active:scale-95"
                     title="Insert Visual (Code Simulation or Diagram)"
                     aria-label="Insert visual"
                   >
-                    <Code size={18} strokeWidth={2.75} />
-                    <span className="text-[8px] font-black leading-none tracking-[0.18em] mt-0.5">VS</span>
+                    <Code size={20} strokeWidth={2.75} />
                   </button>
                 </div>
               </div>
@@ -5206,7 +5210,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                                 ? "bg-violet-500/10 text-violet-400 border-violet-500/20"
                                 : "bg-sky-500/10 text-sky-400 border-sky-500/20"
                           )}>
-                            {seg.media.type === 'video' ? <Youtube className="w-4 h-4" /> : seg.media.type === 'visual' ? <Braces className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
+                            {seg.media.type === 'video' ? <Youtube className="w-4 h-4" /> : seg.media.type === 'visual' ? <Code className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
                           </div>
 
                           {/* Media preview held cleanly without noisy text */}

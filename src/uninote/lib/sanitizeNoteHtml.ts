@@ -76,7 +76,9 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.removeAttribute('loading');
     frame.removeAttribute('allowfullscreen');
-    frame.removeAttribute('allow');
+    // Simulations may request fullscreen / pointer-lock (user-gesture gated);
+    // the opaque sandbox still blocks storage, cookies and parent access.
+    frame.setAttribute('allow', 'fullscreen; pointer-lock');
     return;
   }
   frame.remove();

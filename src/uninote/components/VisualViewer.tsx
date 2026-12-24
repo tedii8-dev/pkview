@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   X, ZoomIn, ZoomOut, Maximize, RefreshCw, Download, Code, Eye,
-  Braces, RotateCcw,
+  RotateCcw,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getLocalVisualRecord, type VisualRecord } from '../lib/visualsStore';
@@ -32,7 +32,11 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   const [showSource, setShowSource] = useState(false);
   const [sourceText, setSourceText] = useState<string | null>(null);
   const [frameKey, setFrameKey] = useState(0);
+  const [blobUrl, setBlobUrl] = useState('');
+  const [frameState, setFrameState] = useState<'loading' | 'ready' | 'error'>('loading');
   const stageRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const blobUrlRef = useRef('');
   const dialogRef = useRef<HTMLDivElement>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
   const pinchRef = useRef<number | null>(null);
@@ -41,10 +45,37 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     let cancelled = false;
     getLocalVisualRecord(visualId).then(rec => {
       if (cancelled) return;
-      if (rec) setRecord(rec); else setFailed(true);
+      if (!rec || rec.blob.size === 0) { setFailed(true); return; }
+      // Create the object URL in state (never during render): a URL minted in
+      // useMemo can be revoked by an effect cleanup while the DOM still uses it.
+      const url = URL.createObjectURL(rec.blob);
+      blobUrlRef.current = url;
+      setRecord(rec);
+      setBlobUrl(url);
     }).catch(() => { if (!cancelled) setFailed(true); });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      if (blobUrlRef.current) { URL.revokeObjectURL(blobUrlRef.current); blobUrlRef.current = ''; }
+    };
   }, [visualId]);
+
+  // Zoom gestures from inside the simulation (bridge script postMessages).
+  // Only messages from OUR iframe contentWindow are honoured.
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (iframeRef.current && e.source !== iframeRef.current.contentWindow) return;
+      const d = e.data as { __pkVisualBridge?: number; type?: string; deltaY?: number; ctrlKey?: boolean } | null;
+      if (!d || d.__pkVisualBridge !== 1) return;
+      if (d.type === 'wheel' && typeof d.deltaY === 'number') {
+        const factor = d.ctrlKey ? (d.deltaY < 0 ? 1.12 : 1 / 1.12) : (d.deltaY < 0 ? 1.08 : 1 / 1.08);
+        setScale(prev => Math.min(6, Math.max(0.25, prev * factor)));
+      } else if (d.type === 'dblclick') {
+        setScale(prev => (prev > 1.5 ? 1 : 2));
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
 
   useEffect(() => {
     if (!visualId) return;
@@ -70,12 +101,6 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     stage.addEventListener('wheel', onWheel, { passive: false });
     return () => stage.removeEventListener('wheel', onWheel);
   }, [visualId, showSource]);
-
-  const blobUrl = React.useMemo(
-    () => (record ? URL.createObjectURL(record.blob) : ''),
-    [record],
-  );
-  useEffect(() => () => { if (blobUrl) URL.revokeObjectURL(blobUrl); }, [blobUrl]);
 
   const clampScale = (value: number) => Math.min(6, Math.max(0.25, value));
   const resetView = useCallback(() => { setScale(1); setOffset({ x: 0, y: 0 }); }, []);
@@ -153,7 +178,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
             {/* Toolbar */}
             <div className="flex items-center gap-1.5 px-3 py-2 border-b border-white/10 bg-surface/95 flex-wrap">
               <div className="flex items-center gap-2 min-w-0 mr-1">
-                <span className="w-8 h-8 rounded-xl bg-violet-500/10 text-violet-300 border border-violet-500/20 flex items-center justify-center shrink-0"><Braces className="w-4 h-4" /></span>
+                <span className="w-8 h-8 rounded-xl bg-violet-500/10 text-violet-300 border border-violet-500/20 flex items-center justify-center shrink-0"><Code className="w-4 h-4" /></span>
                 <div className="min-w-0">
                   <p className="text-sm font-bold text-text truncate max-w-[220px] sm:max-w-xs">{record?.title || 'Visual'}</p>
                   <p className="text-[11px] text-text/45">{kindLabel}{record?.sourceKind && record.sourceKind !== 'html' ? ` · ${record.sourceKind}` : ''}</p>
@@ -165,7 +190,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                 <button type="button" className={toolBtn} onClick={() => setScale(s => clampScale(s * 1.25))} title="Zoom in" aria-label="Zoom in"><ZoomIn className="w-4.5 h-4.5" /></button>
                 <button type="button" className={cn(toolBtn, scale === 1 && 'text-accent')} onClick={resetView} title="Fit / reset view" aria-label="Fit or reset view"><RotateCcw className="w-4 h-4" /></button>
                 {isSimulation && (
-                  <button type="button" className={toolBtn} onClick={() => setFrameKey(k => k + 1)} title="Reload simulation" aria-label="Reload simulation"><RefreshCw className="w-4 h-4" /></button>
+                  <button type="button" className={toolBtn} onClick={() => { setFrameState('loading'); setFrameKey(k => k + 1); }} title="Reload simulation" aria-label="Reload simulation"><RefreshCw className="w-4 h-4" /></button>
                 )}
                 <button type="button" className={cn(toolBtn, showSource && 'bg-accent/20 text-accent')} onClick={() => void toggleSource()} title={showSource ? 'Back to visual' : 'View source code'} aria-label="Toggle source view">
                   {showSource ? <Eye className="w-4.5 h-4.5" /> : <Code className="w-4.5 h-4.5" />}
@@ -194,18 +219,23 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
               )}
               {!failed && !record && <p className="h-full flex items-center justify-center text-text/40 text-sm">Loading visual…</p>}
               {record && !showSource && (
-                <div className="absolute inset-0 flex items-center justify-center p-3 sm:p-6">
+                <div className={cn('absolute inset-0 p-3 sm:p-6', !isSimulation && 'flex items-center justify-center')}>
                   <div
-                    className={cn('flex items-center justify-center', isSimulation ? 'w-full h-full max-w-6xl' : 'max-w-full max-h-full')}
-                    style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})` }}
+                    className={cn(isSimulation ? 'w-full h-full max-w-6xl mx-auto' : 'max-w-full max-h-full')}
+                    style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`, transformOrigin: 'center center' }}
                   >
                     {isSimulation ? (
                       <iframe
                         key={frameKey}
+                        ref={iframeRef}
                         src={blobUrl}
                         title={record.title}
                         sandbox="allow-scripts"
-                        className="w-full h-full rounded-2xl border border-white/15 bg-[#0c0c0e] shadow-2xl pointer-events-auto"
+                        allow="fullscreen; pointer-lock"
+                        allowFullScreen
+                        onLoad={() => setFrameState('ready')}
+                        onError={() => setFrameState('error')}
+                        className="block w-full h-full min-h-[240px] rounded-2xl border border-white/15 bg-[#0c0c0e] shadow-2xl pointer-events-auto"
                       />
                     ) : (
                       // eslint-disable-next-line @next/next/no-img-element -- blob: URL from the local vault; next/image cannot optimise it
@@ -218,6 +248,17 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                       />
                     )}
                   </div>
+                  {isSimulation && frameState === 'loading' && (
+                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                      <p className="text-text/50 text-sm bg-black/60 border border-white/10 rounded-full px-4 py-2">Loading simulation…</p>
+                    </div>
+                  )}
+                  {isSimulation && frameState === 'error' && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center p-6 pointer-events-none">
+                      <p className="text-text font-semibold">This simulation could not be displayed.</p>
+                      <p className="text-text/50 text-sm max-w-sm">The stored file may be damaged. Use the Source button above to inspect it, or re-insert the visual.</p>
+                    </div>
+                  )}
                 </div>
               )}
               {record && showSource && (

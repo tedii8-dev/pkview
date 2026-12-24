@@ -13,10 +13,10 @@
  * Nothing from a pack is ever executed outside the sandboxed visual frame,
  * and non-browser code is only ever shown as text.
  */
-import { registerPreparedVisual } from './visualsStore';
+import { computeVisualId } from './visualsStore';
 import {
   classifyByName, prepareVisualBlob, fencedCodeBlock, extensionOf,
-  type VisualKind,
+  type PreparedVisual, type VisualKind,
 } from './visualMarker';
 import type { Folder, Note } from '../firebase';
 
@@ -31,12 +31,21 @@ export interface PackEntryFile {
   blob: Blob;
 }
 
+export interface PendingPackVisual {
+  id: string;
+  prepared: PreparedVisual;
+  filename?: string;
+}
+
 export interface PackImportPlan {
   folder: Folder;
   createdFolder: boolean;
   note: Note;
   imported: string[];
   skipped: { path: string; reason: string }[];
+  /** Visuals are NOT persisted during planning; the caller registers them
+   *  only after the folder+note save succeeds (no orphaned blobs). */
+  pendingVisuals: PendingPackVisual[];
 }
 
 interface PackManifestVisual { file: string; kind?: string; title?: string; after?: string }
@@ -187,6 +196,7 @@ export async function planPackImport(
   };
 
   const consumed = new Set<string>(['pack.json', ...notePaths]);
+  const pendingVisuals: PendingPackVisual[] = [];
   for (const spec of visualSpecs) {
     const entry = byPath.get(spec.file);
     if (!entry) { skipped.push({ path: spec.file, reason: 'Listed in pack.json but missing from the ZIP' }); continue; }
@@ -194,15 +204,13 @@ export async function planPackImport(
     const classified = classifyByName(spec.file, entry.blob.type);
     if (!classified) { skipped.push({ path: spec.file, reason: 'Unsupported visual type' }); continue; }
     try {
-      if (classified.sourceKind === 'image') {
+      if (classified.sourceKind === 'image' || classified.runnable) {
         // Raster diagrams/graphs ride the unified visual viewer in packs
-        // (single uploads still use the classic image pipeline).
+        // (single uploads still use the classic image pipeline). Registration
+        // is deferred to the caller (after the note save succeeds).
         const prepared = await prepareVisualBlob({ file: entry.blob, filename: spec.file, title: spec.title, kindHint: (spec.kind as VisualKind) || undefined });
-        const id = await registerPreparedVisual(prepared, spec.file);
-        appendMarker(spec.after ? (normalizePackPath(spec.after) || spec.after) : undefined, `[pk-visual](${id}) @@center:large@@`);
-      } else if (classified.runnable) {
-        const prepared = await prepareVisualBlob({ file: entry.blob, filename: spec.file, title: spec.title, kindHint: (spec.kind as VisualKind) || undefined });
-        const id = await registerPreparedVisual(prepared, spec.file);
+        const id = await computeVisualId(prepared.blob, prepared.ext);
+        pendingVisuals.push({ id, prepared, filename: spec.file });
         appendMarker(spec.after ? (normalizePackPath(spec.after) || spec.after) : undefined, `[pk-visual](${id}) @@center:large@@`);
       } else {
         skipped.push({ path: spec.file, reason: 'Not a browser-runnable visual (use .html/.svg/.js/.css/.json or an image)' });
@@ -260,6 +268,6 @@ export async function planPackImport(
     isLocalOnly: true,
   } as Note;
 
-  return { folder, createdFolder: !existing, note, imported, skipped };
+  return { folder, createdFolder: !existing, note, imported, skipped, pendingVisuals };
 }
 
