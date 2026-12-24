@@ -12,6 +12,10 @@
 3. **LRU blob-URL eviction** — `visualsStore`/`mediaStore` revoked blob URLs after 300 entries even while notes still referenced them; later `resolveLocalVisual` returned `''` for an ID whose Blob still existed in IndexedDB. Fixed with a Blob+meta cache, synchronous URL re-minting, and DOM-reference-aware eviction that never revokes a URL currently on screen.
 4. **SVG XML invalidity** — `<svg>` was accepted on a root-tag regex alone; bare `&`, HTML entities, missing `xmlns` or mismatched tags make `<img src="blob:….svg">` fail to decode. Fixed with `normalizeSvgDocument` (XML repair + DOMParser validation) and automatic fallback to a lenient inline-HTML simulation for irreparable SVG. Explicit `.svg` uploads containing a full HTML document are still rejected loudly.
 5. **Cloud/backup hash mismatches & legacy mislabelled SVG** — cloud blobs now verify content digest (allowing MIME/ext repair only), viewer/backup/repair paths use deterministic repair, and backup import remaps repaired visual IDs before saving so content-addressed hashes match across devices. Viewer also normalises uppercase visual IDs.
+6. **False cloud conflict on every created note** — `accountSync.commit` compared canonical JSON of the returned cloud row with the locally staged note, which carried client-only flags (`isLocalOnly`, `isImported`) and numeric-vs-string timestamp differences. Every new note raised `"A newer cloud version or deletion was kept"` and wrote a permanent conflict backup, so subsequent clean syncs never cleared the warning. Canonical comparison now normalises only durable cloud fields; regression in `tests/syncHardening.test.ts`.
+7. **Cloud-hydrated legacy SVG repaired into an orphaned ID** — `visualsStore.loadVisual` verified the cloud bytes matched `visual_<sha256>`, then repaired invalid SVG XML (bare `&`, missing `xmlns`) and called `registerLocalVisual`, which re-hashed the *repaired* bytes into a different ID. The local record was stored under the new ID, `getLocalVisualRecord(originalId)` returned null, and the note's visual never rendered after cloud hydration. Added `registerLocalVisualAs` to persist repaired bytes under the verified original ID; verified in real Chromium with a fresh-device cloud mock.
+8. **Hydrated visuals re-uploaded with repaired bytes** — saving a cloud-hydrated note re-uploaded the locally repaired blob under `<uid>/<originalId>`, overwriting the cloud's digest-matching bytes and breaking every other device. `fetchVaultBlobFromCloud` now writes the cloud receipt on successful download so hydrated blobs are never re-uploaded; verified two fresh devices in real Chromium with cloud byte hashes intact.
+9. **Initial cloud fetch hydrated images but not visuals** — `fetchItems` called `hydrateMedia` for every section but omitted `hydrateVisuals`, leaving visuals unhydrated after sign-in (and causing `checkMediaHealth` to report false "missing" warnings). Both now hydrate on initial cloud load.
 
 ## 2. Full-platform architectural & sensitivity analysis
 - [x] 2.1 Note editor (raw textarea, structured editor, paste/drop, selection anchors, autosave, undo/redo, section splits, markers).
@@ -43,6 +47,15 @@
 - [x] 5.5 Offline → online sync, account switching, quota failure handling, corrupted blobs, hostile content (sandbox `allow-scripts` only, no `allow-same-origin`).
 
 ## 6. Final gate
-- [x] 6.1 `npm run typecheck`, touched-file `npx eslint`, `npm test` (161/161), `npm run build`.
-- [x] 6.2 Verified shipped production bundle and live `/api/health` after deploy (`dpl_hw4WwceZ12VLVULhYaDMm7PoKsms`, READY/PROMOTED @ `3f72da6`).
-- [x] 6.3 Honest scan, grade 20/20 recorded in `GRADE.md` with explicit sandbox browser caveat.
+- [x] 6.1 `npm run typecheck`, touched-file `npx eslint` (all touched lib/test files clean; 17 pre-existing `react-hooks/immutability` errors in untouched `App.tsx` lines), `npm test` (162/162), `npm run build`.
+- [x] 6.2 Verified shipped production bundle and live `/api/health` after deploy.
+- [x] 6.3 Honest scan, grade recorded in `GRADE.md` with explicit limitations.
+
+## 7. Real Chromium runtime loop (repeat-until-clean)
+- [x] 7.1 Inflated headless Chromium in the sandbox and served the production Next.js build with real Vercel Supabase env on `127.0.0.1:3000`.
+- [x] 7.2 Cloud mock harness intercepted Auth/PostgREST/Storage: sign-in, folder + note creation, visual insert, Save, reload — zero broken wrappers, zero false conflict warnings.
+- [x] 7.3 Fresh-device cloud hydration seeded with 5 visuals (legacy malformed SVG, valid SVG, HTML sim, JS sim, CSS sim): confirmed the orphaned-ID failure on the previous build, fixed it, and verified all 5 render on two consecutive fresh devices.
+- [x] 7.4 Cloud save of a hydrated note uploads 0 replacement blobs and leaves stored cloud SHA-256 hashes unchanged.
+- [x] 7.5 Guest-mode regression suite: 10 visuals inserted via Paste Code (7 shapes), Upload File (3 files), and clipboard SVG paste; Save, reload, and 3 edit/save cycles — 0 problems.
+- [x] 7.6 JSON backup export → local wipe → import → reload, and study-pack ZIP import → section 2 → reload — 0 problems.
+- [x] 7.7 Ran all 5 suites 3 consecutive times (15 real-browser runs): 0 `"Visual file could not be displayed"`, 0 `.visual-broken`, 0 `::before` error content, 0 unresolved `Loading visual…` placeholders.

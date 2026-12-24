@@ -260,6 +260,38 @@ export async function registerPreparedVisual(prepared: PreparedVisual, filename?
   });
 }
 
+/**
+ * Store a cloud-hydrated visual under its content-addressed ID even when its
+ * bytes were repaired in memory for browser decoding. Callers MUST verify the
+ * original cloud bytes matched the ID digest first. Recomputing the ID from
+ * repaired bytes here would store the record under a different key, leaving
+ * the note's original reference permanently unresolved.
+ */
+export async function registerLocalVisualAs(
+  id: string,
+  blob: Blob,
+  meta: { kind: VisualKind; mime: string; sourceKind: VisualSourceKind; title: string; filename?: string; sourceText?: string },
+): Promise<string> {
+  const key = String(id || '').toLowerCase();
+  if (!isVisualId(key)) throw new Error('Invalid visual id');
+  pendingWrites++;
+  listeners.forEach(listener => listener());
+  try {
+    await putRecord({
+      id: key, blob, kind: meta.kind, mime: meta.mime, sourceKind: meta.sourceKind,
+      title: meta.title || 'Visual', filename: meta.filename, sourceText: meta.sourceText,
+      createdAt: Date.now(),
+    });
+    return key;
+  } catch (error) {
+    reportStorageFailure('The visual could not be saved to the local visuals vault. No notes or existing images were deleted. Free storage and try again.');
+    throw error;
+  } finally {
+    pendingWrites--;
+    listeners.forEach(listener => listener());
+  }
+}
+
 /** Synchronous resolution for the renderers (empty string until hydrated). */
 export function resolveLocalVisual(id: string): string {
   const key = String(id || '').toLowerCase();
@@ -303,21 +335,22 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
           let sourceKind = source.sourceKind || 'html';
           let blob = source.blob;
           const title = source.title || 'Visual';
-          const ext = extensionFromId(key);
-          // Content-addressed IDs must match the bytes; allow only an
-          // extension/MIME repair of the exact same content digest.
+          // Content-addressed IDs must match the original cloud bytes; allow
+          // only an extension/MIME repair of the exact same content digest.
           if (!(await matchesVisualIdDigest(source.blob, key))) {
             console.warn('Cloud visual hash mismatch for', key);
             return null;
           }
-          // Repair legacy/hand-edited SVG records that browsers refuse to decode.
+          // Repair legacy/hand-edited SVG records that browsers refuse to
+          // decode, then store under the ORIGINAL ID so the note's reference
+          // resolves instead of pointing to an orphaned new hash.
           const repaired = await repairVisualBlob(blob, mime);
           if (repaired) {
             blob = repaired.blob; mime = repaired.mime;
             kind = repaired.kind; sourceKind = repaired.sourceKind;
           }
-          await registerLocalVisual(blob, {
-            kind, mime, sourceKind, title, filename: source.filename, ext,
+          await registerLocalVisualAs(key, blob, {
+            kind, mime, sourceKind, title, filename: source.filename,
           });
           record = await getLocalVisualRecord(key);
         }
@@ -351,8 +384,6 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
   })().finally(() => { resolving.delete(key); }));
   return resolving.get(key)!;
 }
-
-const extensionFromId = (id: string): string | undefined => id.match(/\.([a-z0-9]+)$/i)?.[1];
 
 /** Pull every visual referenced by content into the resolution cache. */
 export async function hydrateVisuals(content: string): Promise<void> {

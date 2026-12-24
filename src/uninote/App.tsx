@@ -362,7 +362,10 @@ export default function App() {
       syncUnsubRef.current = () => { stopFolders(); stopNotes(); };
       // Repair/report pass: hydrate what exists locally or in the cloud, and
       // surface (never hide) references that resolve nowhere.
-      for (const note of allNotes) for (const section of note.sections) void hydrateMedia(section.content).catch(() => undefined);
+      for (const note of allNotes) for (const section of note.sections) {
+        void hydrateMedia(section.content).catch(() => undefined);
+        void hydrateVisuals(section.content).catch(() => undefined);
+      }
       void checkMediaHealth(uid, allNotes).then(health => {
         if (!isCurrent()) return;
         if (health.missing.length) setCloudWarning(`${health.missing.length} image(s) in your notes could not be found in this browser or in your cloud backup. The notes and their layout are intact; re-insert those images to restore them.`);

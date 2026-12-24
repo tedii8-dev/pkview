@@ -597,6 +597,11 @@ export async function fetchVaultBlobFromCloud(uid: string, id: string): Promise<
     // slice() preserves bytes across Blob realms and sets the indexed MIME
     // without stringifying a foreign Blob (jsdom/Node interop).
     const blob = data.type === typed.mime ? data : data.slice(0, data.size, typed.mime);
+    // Cloud already has these exact bytes. Writing the receipt prevents a
+    // later note save from re-uploading a locally repaired visual (whose bytes
+    // differ from the content-addressed ID) and breaking other devices.
+    writeLocalValue(mediaReceiptsKey(uid), JSON.stringify({ ...readMediaMap(mediaReceiptsKey(uid)), [id]: 'supabase' }));
+    settleMedia(uid, id);
     return {
       blob, mime: typed.mime, filename: typed.filename || undefined,
       kind: (typed.kind as VisualKind) || null,

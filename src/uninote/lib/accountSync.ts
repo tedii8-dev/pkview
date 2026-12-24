@@ -18,7 +18,25 @@ export function createAccountSync(deps: Dependencies) {
     try { deps.assertOwner(uid); } catch { return; }
     deps.warn(message);
   };
-  const canonical = (value: any): string => JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item);
+  // Compare only durable cloud fields. Client-only flags (isLocalOnly,
+  // isImported) and string-vs-number timestamps from PostgREST are never
+  // conflicts: treating them as such produced a false "newer cloud version"
+  // warning on every newly created note and left a stale conflict backup.
+  const canonical = (value: any): string => {
+    const { isLocalOnly: _localOnly, isImported: _imported, ...item } = value || {};
+    const normalize = (entry: any, key = ''): any => {
+      if (Array.isArray(entry)) return entry.map(child => normalize(child));
+      if (entry && typeof entry === 'object') {
+        return Object.fromEntries(Object.entries(entry)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([childKey, childValue]) => [childKey, normalize(childValue, childKey)]));
+      }
+      if (['createdAt', 'updatedAt', 'deletedAt', 'created_at', 'updated_at', 'deleted_at'].includes(key)
+        && typeof entry === 'string' && entry.trim() !== '' && Number.isFinite(Number(entry))) return Number(entry);
+      return entry;
+    };
+    return JSON.stringify(normalize(item));
+  };
   const key = (uid: string) => `uninote_outbox_${uid}`;
   const pending = (uid: string): PendingWrite[] => {
     const raw = deps.read(key(uid));

@@ -90,6 +90,7 @@ import * as sync from '../src/uninote/supabase';
 import { registerLocalBlob } from '../src/uninote/utils/mediaStore';
 import { prepareVisualBlob, buildVisualMarker } from '../src/uninote/lib/visualMarker';
 import { registerPreparedVisual } from '../src/uninote/lib/visualsStore';
+import { getCloudWarning } from '../src/uninote/lib/cloudStatus';
 
 const uid = 'user-1';
 
@@ -139,6 +140,18 @@ describe('Sync & auth hardening', () => {
     expect(seen.at(-1)).toBe('new-account');
     expect(sync.getSupabaseAuth().currentUser?.uid).toBe('new-account');
     unsub();
+  });
+
+  it('does not flag a normal note save as a cloud conflict', async () => {
+    const note = await sync.createNote(uid, 'general', 'Fresh cloud note', [
+      { id: 's1', title: 'Intro', content: 'Hello cloud' },
+    ]);
+    expect(tables.notes.find(row => row.id === note.id)?.title).toBe('Fresh cloud note');
+    expect(getCloudWarning()).toBeNull();
+    expect(localStorage.getItem(`uninote_conflicts_${uid}`)).toBeNull();
+    await sync.saveNoteDirect(uid, { ...note, title: 'Edited cloud note' });
+    expect(getCloudWarning()).toBeNull();
+    expect(tables.notes.find(row => row.id === note.id)?.title).toBe('Edited cloud note');
   });
 
   it('preserves owner isolation across rapid account switching', async () => {
