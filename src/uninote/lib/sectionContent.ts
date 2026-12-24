@@ -1,4 +1,5 @@
 import { extractYouTubeId } from './youtube';
+import { parseVisualMarkerLine, type VisualKind } from './visualMarker';
 
 export const isMediaLine = (line: string): boolean => {
   if (!line || typeof line !== 'string') return false;
@@ -6,6 +7,7 @@ export const isMediaLine = (line: string): boolean => {
     .replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '')
     .replace(/(\]\([^)]*?)\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '$1')
     .trim();
+  if (parseVisualMarkerLine(text)) return true;
   if (/^!\[.*?\]\(((?:[^()]+|\([^()]*\))+)\)$/.test(text)) return true;
   if (/^\[(?:youtube|video)\]\(((?:[^()]+|\([^()]*\))+)\)$/i.test(text)) return true;
   if (/^media_[a-zA-Z0-9._-]+$/.test(text)) return true;
@@ -20,7 +22,9 @@ export interface ContentSegment {
   end?: number;
   media?: {
     lineIndex: number;
-    type: 'video' | 'image';
+    type: 'video' | 'image' | 'visual';
+    visualId?: string;
+    kind?: VisualKind;
     url: string;
     alt?: string;
     align: 'left' | 'center' | 'right';
@@ -179,7 +183,8 @@ export const parseContentIntoSegments = (content: string): ContentSegment[] => {
     if (isMediaLine(line)) {
       flushText();
 
-      let mediaType: 'video' | 'image' = 'image';
+      let mediaType: 'video' | 'image' | 'visual' = 'image';
+      let visualId: string | undefined;
       let url = '';
       let alt = '';
       let align: 'left' | 'center' | 'right' = 'center';
@@ -191,8 +196,13 @@ export const parseContentIntoSegments = (content: string): ContentSegment[] => {
         size = alignMatch[2].toLowerCase() as any;
       }
 
+      const visualParsed = parseVisualMarkerLine(line);
       const ytBracketMatch = line.match(/\[(?:youtube|video)\]\(((?:[^()]+|\([^()]*\))+)\)/i);
-      if (ytBracketMatch) {
+      if (visualParsed) {
+        mediaType = 'visual';
+        visualId = visualParsed.id;
+        url = visualParsed.id;
+      } else if (ytBracketMatch) {
         mediaType = 'video';
         url = ytBracketMatch[1].trim();
       } else {
@@ -228,7 +238,8 @@ export const parseContentIntoSegments = (content: string): ContentSegment[] => {
           align,
           size,
           rawTag: line,
-          videoId
+          videoId,
+          visualId
         }
       });
       continue;

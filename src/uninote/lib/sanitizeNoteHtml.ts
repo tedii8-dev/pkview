@@ -1,5 +1,6 @@
 import { isLocalMediaObjectUrl } from '../utils/mediaStore';
 import DOMPurify from 'dompurify';
+import { isVisualId } from './visualMarker';
 
 // Keep a narrow note vocabulary. Scripts, forms, base, objects, arbitrary SVG,
 // srcdoc, event handlers and CSS are never accepted from note content.
@@ -12,7 +13,7 @@ const tags = [
 const attributes = [
   'style', 'class', 'title', 'href', 'src', 'alt', 'width', 'height', 'loading',
   'colspan', 'rowspan', 'start', 'type', 'aria-label',
-  'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size',
+  'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size', 'data-visual-id', 'data-visual-kind',
   'viewBox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap',
   'stroke-linejoin', 'd', 'cx', 'cy', 'r', 'xmlns', 'allowfullscreen',
 ];
@@ -20,6 +21,9 @@ const attributes = [
 const isSafeUrl = (value: string, image = false): boolean => {
   if (/^[\u0000-\u0020]|[\u0000-\u001f\u007f]/.test(value)) return false;
   if (image && isLocalMediaObjectUrl(value)) return true;
+  // Blob URLs are only mintable by same-origin script (which note HTML cannot run);
+  // visual iframes additionally require a valid data-visual-id in the hook below.
+  if (/^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(value)) return true;
   if (image && /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[a-z0-9+/=]+$/i.test(value)) return true;
   // Relative paths, local media IDs, fragments, and explicit web links only.
   if (/^[a-z][a-z\d+.-]*:/i.test(value)) return /^https?:\/\//i.test(value);
@@ -44,7 +48,9 @@ DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
   if (data.attrName === 'data-align') data.keepAttr = /^(left|center|right)$/.test(data.attrValue);
   if (data.attrName === 'data-size') data.keepAttr = /^(small|medium|large|full)$/.test(data.attrValue);
   if (data.attrName === 'data-video-id') data.keepAttr = /^[\w-]{11}$/.test(data.attrValue);
-  if (data.attrName === 'data-media-type') data.keepAttr = /^(image|video)$/.test(data.attrValue);
+  if (data.attrName === 'data-media-type') data.keepAttr = /^(image|video|visual)$/.test(data.attrValue);
+  if (data.attrName === 'data-visual-id') data.keepAttr = isVisualId(data.attrValue);
+  if (data.attrName === 'data-visual-kind') data.keepAttr = /^(simulation|diagram|graph)$/.test(data.attrValue);
 });
 
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {
@@ -53,15 +59,27 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   // Absolute, exact host, exact embed path, numeric start only. No alternate
   // hosts, credentials, ports, srcdoc, arbitrary query parameters or fragments.
   const src = frame.getAttribute('src') || '';
-  if (!/^https:\/\/www\.youtube-nocookie\.com\/embed\/[a-zA-Z0-9_-]{11}(?:\?start=\d+)?$/.test(src)) {
-    frame.remove();
+  if (/^https:\/\/www\.youtube-nocookie\.com\/embed\/[a-zA-Z0-9_-]{11}(?:\?start=\d+)?$/.test(src)) {
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
+    frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+    frame.setAttribute('loading', 'lazy');
+    frame.removeAttribute('allowfullscreen');
+    frame.setAttribute('allow', 'encrypted-media; picture-in-picture; fullscreen');
     return;
   }
-  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
-  frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-  frame.setAttribute('loading', 'lazy');
-  frame.removeAttribute('allowfullscreen');
-  frame.setAttribute('allow', 'encrypted-media; picture-in-picture; fullscreen');
+  // VS visuals: a same-origin blob document in an opaque-origin sandbox.
+  // allow-scripts WITHOUT allow-same-origin: the simulation can run, draw and
+  // interact, but cannot read the note, storage, cookies or parent page.
+  const visualId = frame.getAttribute('data-visual-id') || '';
+  if (isVisualId(visualId) && /^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(src)) {
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.removeAttribute('loading');
+    frame.removeAttribute('allowfullscreen');
+    frame.removeAttribute('allow');
+    return;
+  }
+  frame.remove();
 });
 
 export function sanitizeNoteHtml(html: string): string {

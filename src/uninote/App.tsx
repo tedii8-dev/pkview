@@ -41,11 +41,17 @@ import {
   Cloud, CloudOff, Undo, Redo, CloudUpload, Highlighter, Underline,
   Youtube, Play, CheckCircle2, AlertCircle, Search, ChevronUp, ChevronDown, SlidersHorizontal,
   Sparkles, BookOpen, List, Hash, Copy, FileDown, RotateCcw, Share2, Palette, Clock,
-  Layers, Pencil
+  Layers, Pencil, Braces, MonitorPlay, Package
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import { StorageMeter } from './components/StoragePanel';
-import { ConfirmModal, PromptModal, YouTubeModal, ImageModal } from './components/modals';
+import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
+import { VisualViewer } from './components/VisualViewer';
+import { getLocalVisualRecord, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
+import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf } from './lib/visualMarker';
+import { planPackImport, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
+import { useVisualRevision } from './hooks/useVisualRevision';
+import JSZip from 'jszip';
 import TurndownService from 'turndown';
 import { getLocalMediaBlob, getAllLocalMediaBlobs, registerLocalImage, resolveLocalImage, sanitizeContentImages, getMediaCandidates, getPendingMediaWrites, subscribeMedia, compressImageFile, hydrateMedia } from './utils/mediaStore';
 
@@ -59,6 +65,7 @@ const cleanSnippet = (content?: string) => {
   const cleaned = content
     .replace(/^#+\s+/gm, '')
     .replace(/\[(?:youtube|video)\]\([^)]+\)(?:[ \t]*@@[a-z0-9-]+@@)?/gi, '')
+    .replace(/\[pk-visual\]\([^)]+\)(?:[ \t]*@@[a-z0-9-]+@@)?/gi, '')
     .replace(/!\[[^\]]*\]\([^)]+\)(?:[ \t]*@@[a-z0-9-]+@@)?/g, '')
     .replace(/\$\$[\s\S]*?\$\$/g, '')
     .replace(/\$[^$\n]+\$/g, '')
@@ -1329,7 +1336,10 @@ export default function App() {
     try {
       const current = loadGuestNotes(user?.uid);
       const notes = exportTarget.notes.map(note => current.find(item => item.id === note.id) || note).map(note => exportCurrentOnly && exportTarget.sectionIndex !== undefined ? { ...note, sections: [note.sections[exportTarget.sectionIndex]] } : note);
-      const backup = await createVaultBackup(notes, exportTarget.folders, async id => (await getLocalMediaBlob(id)) || (user ? fetchVaultMediaFromFirestore(user.uid, id) : null));
+      const backup = await createVaultBackup(notes, exportTarget.folders, async id => (await getLocalMediaBlob(id)) || (user ? fetchVaultMediaFromFirestore(user.uid, id) : null), async (visualId: string) => {
+        const rec = await getLocalVisualRecord(visualId);
+        return rec ? { blob: rec.blob, kind: rec.kind, title: rec.title, mime: rec.mime } : null;
+      });
       const content = format === 'json' ? JSON.stringify(backup) : format === 'md' ? backupMarkdown(backup) : backupHtml(backup);
       if (new TextEncoder().encode(content).length > 50 * 1024 * 1024) throw new Error('Export exceeds 50 MB. Export fewer notes or individual sections.');
       const filename = `${exportTarget.title}.${format}`.replace(/[\\/:*?"<>|]/g, '_');
@@ -1355,12 +1365,20 @@ export default function App() {
     try {
       if (file.size > 50 * 1024 * 1024) throw new Error('Import exceeds 50 MB; split the backup into smaller vaults.');
       const raw = await file.text();
+      if (/\.zip$/i.test(file.name)) { await handleImportZip({ target: { files: [file], value: '' } } as unknown as ChangeEvent<HTMLInputElement>); return; }
       const parsed = /\.json$/i.test(file.name) ? JSON.parse(raw) : { title: file.name.replace(/\.[^.]+$/, ''), content: raw };
       const existingFolders = loadGuestFolders(uid);
       const destination = currentParentId || existingFolders.find(folder => !folder.parentId)?.id || `folder_${crypto.randomUUID()}`;
       const plan = planVaultImport(parsed, destination);
       const mediaMap = new Map<string, string>();
       for (const [id, value] of Object.entries(plan.media)) mediaMap.set(id, await registerLocalImage(value, id));
+      for (const [visualId, entry] of Object.entries(plan.visuals)) {
+        const { blob } = dataUrlToBlobGeneral(entry.dataUrl);
+        await registerLocalVisual(blob, {
+          kind: (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph',
+          mime: entry.mime, sourceKind: 'html', title: entry.title || 'Visual',
+        }).catch(() => undefined);
+      }
       let missingImages = 0;
       for (const note of plan.notes) for (const section of note.sections) {
         section.content = section.content.replace(/(^|[\s(])(media_[a-zA-Z0-9._-]+)(?=[\s)"']|$)/gm, (_, prefix, id) => prefix + (mediaMap.get(id) || id));
@@ -1381,6 +1399,50 @@ export default function App() {
       setSyncStatus(folderSaved && notesSaved ? 'local' : 'error');
       showToast(`Imported ${plan.notes.length} note(s) and ${plan.folders.length} folder(s). Imports remain local until explicitly kept.`, 'success');
     } catch (err: any) { if ((uid || null) === accountUidRef.current) showToast(`Failed to import file: ${err.message}`, 'error'); }
+  };
+
+  const handleImportZip = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]; event.target.value = '';
+    if (!file) return;
+    editorFlushRef.current?.();
+    const uid = user?.uid;
+    try {
+      if (file.size > PACK_MAX_ZIP_BYTES) throw new Error('Study pack exceeds 50 MB; split it into smaller packs.');
+      const zip = await JSZip.loadAsync(file);
+      // Pre-decompression bomb guard: JSZip records each entry's uncompressed
+      // size; refuse oversized archives BEFORE inflating anything into memory.
+      let declaredBytes = 0;
+      for (const entry of Object.values(zip.files)) {
+        if (entry.dir) continue;
+        const uncompressed = (entry as any)._data?.uncompressedSize;
+        if (typeof uncompressed === 'number') declaredBytes += uncompressed;
+      }
+      if (declaredBytes > PACK_MAX_TOTAL_BYTES) throw new Error('Study pack expands beyond 100 MB; split it into smaller packs.');
+      const entries = Object.values(zip.files).filter(f => !f.dir).map(f => ({ path: f.name, blobPromise: f.async('blob') as Promise<Blob> }));
+      const blobs = await Promise.all(entries.map(async e => ({ path: e.path, blob: await e.blobPromise })));
+      const existingFolders = loadGuestFolders(uid);
+      const parent = allFolders.find(f => f.id === currentParentId) || null;
+      const plan = await planPackImport(blobs, {
+        destinationParentId: parent?.id ?? null,
+        destinationLevel: parent ? (parent.level ?? 0) + 1 : 0,
+        existingFolders,
+      });
+      if ((uid || null) !== accountUidRef.current) return;
+      const folders = loadGuestFolders(uid);
+      const nextFolders = plan.createdFolder ? [...folders, plan.folder] : folders;
+      const nextNotes = [plan.note, ...loadGuestNotes(uid)];
+      const folderSaved = saveGuestFolders(nextFolders, uid);
+      const notesSaved = saveGuestNotes(nextNotes, uid);
+      setAllFolders(nextFolders); setAllVaultNotes(nextNotes);
+      if (plan.skipped.length) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
+      const detail = plan.skipped.slice(0, 4).map(x => `${x.path.split('/').pop()} (${x.reason})`).join('; ');
+      showToast(`Study pack imported: ${plan.imported.length} file(s)${plan.imported.length ? ' — ' + plan.imported.slice(0, 3).join(', ') : ''}.${plan.skipped.length ? ` Skipped: ${detail}${plan.skipped.length > 4 ? ` +${plan.skipped.length - 4} more` : ''}` : ''}`, 'success');
+      addToRecentNotes(plan.note.id);
+      handleSelectNote(plan.note, 0, 0);
+      setSyncStatus(folderSaved && notesSaved ? 'local' : 'error');
+    } catch (err: any) {
+      if ((uid || null) === accountUidRef.current) showToast(`Study pack import failed: ${err.message}`, 'error');
+    }
   };
 
   const handleKeepNote = async (targetSections?: NoteSection[]) => {
@@ -1527,13 +1589,13 @@ export default function App() {
                 {/* Working Import Button */}
                 <label
                   className="flex items-center gap-2 px-3 sm:px-3.5 py-2 rounded-xl bg-accent text-on-accent font-bold text-xs sm:text-sm hover:bg-accent/90 active:scale-95 transition-all shadow-md shadow-accent/15 cursor-pointer shrink-0"
-                  title="Import Note (.json, .md, .txt)"
+                  title="Import Note(.json, .md, .txt) or Study Pack (.zip)"
                 >
                   <Upload className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
                   <span>Import</span>
                   <input
                     type="file"
-                    accept=".json,.md,.markdown,.txt"
+                    accept=".json,.md,.markdown,.txt,.zip"
                     onChange={handleImportVault}
                     className="hidden"
                   />
@@ -1754,6 +1816,12 @@ export default function App() {
                           <Upload className="w-4 h-4 text-purple-400" />
                           <span>Import Vault (.json)</span>
                           <input type="file" accept=".json" onChange={(e) => { handleImportVault(e); setIsUserDrawerOpen(false); }} className="hidden" />
+                        </label>
+
+                        <label className="w-full flex items-center gap-3 p-3.5 rounded-xl bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] text-text font-medium text-sm transition-all cursor-pointer shadow-sm">
+                          <Package className="w-4 h-4 text-violet-400" />
+                          <span>Import Study Pack (.zip)</span>
+                          <input type="file" accept=".zip" onChange={(e) => { void handleImportZip(e); setIsUserDrawerOpen(false); }} className="hidden" />
                         </label>
                       </div>
 
@@ -2843,7 +2911,7 @@ const MATH_SNIPPET_CATEGORIES: { category: string; items: MathSnippet[] }[] = [
 ];
 
 interface ActiveMediaTarget {
-  mediaType: 'image' | 'video';
+  mediaType: 'image' | 'video' | 'visual';
   identifier: string;
   align: 'left' | 'center' | 'right';
   size: 'small' | 'medium' | 'large' | 'full';
@@ -2889,6 +2957,7 @@ export const LatexBlockView: React.FC<{ formula: string; displayMode?: boolean }
 // Memoized High-Performance Markdown Preview Component
 const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia }: MarkdownPreviewProps) => {
   const mediaRevision = useMediaRevision();
+  const visualRevision = useVisualRevision();
   const renderRef = useRef<HTMLDivElement>(null);
   const prevBaseContentRef = useRef<string>('');
   const cachedHtmlRef = useRef<string>('');
@@ -2896,11 +2965,11 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 
   // Memoize base content (strip markers) so marked.parse and KaTeX only run when actual text or new media changes
   const normalizeBase = useCallback((str: string) => str.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, ''), []);
-  const currentBase = useMemo(() => `${normalizeBase(content)}:media-${mediaRevision}`, [content, normalizeBase, mediaRevision]);
+  const currentBase = useMemo(() => `${normalizeBase(content)}:media-${mediaRevision}:visual-${visualRevision}`, [content, normalizeBase, mediaRevision, visualRevision]);
 
   const htmlContent = useMemo(() => {
     return renderContent(content);
-  }, [content, mediaRevision]);
+  }, [content, mediaRevision, visualRevision]);
 
   // Dedicated event listener for gear icon & media layout clicks (always attached regardless of fast-path)
   useEffect(() => {
@@ -2961,6 +3030,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
   }, [onSelectMedia]);
 
   useEffect(() => { void hydrateMedia(content).catch(() => undefined); }, [content]);
+  useEffect(() => { void hydrateVisuals(content).catch(() => undefined); }, [content]);
 
   useEffect(() => {
     if (isEditing) return;
@@ -3160,10 +3230,13 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   const [highlightColor, setHighlightColor] = useState('#ffff00');
   const [isYouTubeModalOpen, setIsYouTubeModalOpen] = useState(false);
   const [isImageModalOpen, setIsImageModalOpen] = useState(false);
+  const [isVisualModalOpen, setIsVisualModalOpen] = useState(false);
+  const [viewingVisualId, setViewingVisualId] = useState<string | null>(null);
+  const pendingVisualAnchorRef = useRef<{ sectionId: string; base: string; start: number; end: number } | null>(null);
 
   // Structured Boxed Editor Mode ('structured' separates insertions with faint boxes; 'raw' shows plain markdown)
   const [editorMode, setEditorMode] = useState<'structured' | 'raw'>('raw');
-  useEffect(() => { flushPendingContent(); }, [editorMode, settingsOpen, sidebarOpen, isYouTubeModalOpen, isImageModalOpen, flushPendingContent]);
+  useEffect(() => { flushPendingContent(); }, [editorMode, settingsOpen, sidebarOpen, isYouTubeModalOpen, isImageModalOpen, isVisualModalOpen, flushPendingContent]);
 
   const parsedSegments = useMemo(() => {
     return parseContentIntoSegments(textBuffer);
@@ -3302,9 +3375,10 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   // Active Media Overlay (interactive click-to-adjust in preview)
   const [activeMediaOverlay, setActiveMediaOverlay] = useState<ActiveMediaTarget | null>(null);
   const [isTargetingMedia, setIsTargetingMedia] = useState(false);
+  useVisualRevision();
   const [activeEditorMedia, setActiveEditorMedia] = useState<{
     lineIndex: number;
-    type: 'image' | 'video';
+    type: 'image' | 'video' | 'visual';
     url: string;
     align: 'left' | 'center' | 'right';
     size: 'small' | 'medium' | 'large' | 'full';
@@ -3338,7 +3412,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
 
   const lastTargetedMediaRef = useRef<{
     lineIndex: number;
-    type: 'image' | 'video';
+    type: 'image' | 'video' | 'visual';
     url: string;
     align: 'left' | 'center' | 'right';
     size: 'small' | 'medium' | 'large' | 'full';
@@ -3402,7 +3476,10 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     flushPendingContent();
     try {
       const current = { ...note, sections: [sectionsRef.current[currentSectionIndexRef.current]] };
-      const backup = await createVaultBackup([current], [], async id => (await getLocalMediaBlob(id)) || (user ? fetchVaultMediaFromFirestore(user.uid, id) : null));
+      const backup = await createVaultBackup([current], [], async id => (await getLocalMediaBlob(id)) || (user ? fetchVaultMediaFromFirestore(user.uid, id) : null), async (visualId: string) => {
+        const rec = await getLocalVisualRecord(visualId);
+        return rec ? { blob: rec.blob, kind: rec.kind, title: rec.title, mime: rec.mime } : null;
+      });
       downloadFile(backupMarkdown(backup), `${note.title}.md`, 'text/markdown');
     } catch (error: any) { showToast?.(`Export failed: ${error.message}`, 'error'); }
   };
@@ -3943,10 +4020,16 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     return true;
   };
   const handlePasteIntercept = async (event: ClipboardEvent) => {
-    const file = Array.from(event.clipboardData.items).find(item => item.type.startsWith('image/'))?.getAsFile();
+    const pastedFiles = Array.from(event.clipboardData.items).map(item => item.getAsFile()).filter((f): f is File => Boolean(f));
+    const file = pastedFiles.find(f => f.type.startsWith('image/') && f.type !== 'image/svg+xml');
+    const visualFile = pastedFiles.find(f => {
+      if (f === file) return false;
+      const classified = classifyByName(f.name || '', f.type || '');
+      return Boolean(classified && (classified.runnable || classified.sourceKind === 'code'));
+    });
     const html = event.clipboardData.getData('text/html');
     const plain = event.clipboardData.getData('text/plain');
-    if (!file && !html && !plain) return;
+    if (!file && !visualFile && !html && !plain) return;
     event.preventDefault();
     const anchor = captureInsertion();
     flushPendingContent();
@@ -3955,6 +4038,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
         const fileToUpload = await compressImageFile(file);
         const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
         insertForSection(anchor, `\n![Pasted Image](${reference}) @@center:medium@@\n`);
+      } else if (visualFile) {
+        await insertVisualFileAtAnchor(anchor, visualFile);
       } else {
         const text = html ? new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' }).turndown(html) : plain;
         insertForSection(anchor, text.includes('data:image/') ? await sanitizeContentImages(text) : text);
@@ -4113,15 +4198,17 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
 
     let extractedUrl = activeEditorMedia?.url || lastTargetedMediaRef.current?.url || '';
     if (!extractedUrl) {
+      const visualMatch = newLine.match(/\[pk-visual\]\((visual_[a-f0-9]{64}\.[a-z0-9]+)\)/i);
       const imgMatch = newLine.match(/!\[.*?\]\((.*?)\)/);
-      if (imgMatch) extractedUrl = imgMatch[1];
       const ytMatch = newLine.match(/\[(?:youtube|video)\]\((.*?)\)/i);
-      if (ytMatch) extractedUrl = ytMatch[1];
+      if (visualMatch) extractedUrl = visualMatch[1];
+      else if (imgMatch) extractedUrl = imgMatch[1];
+      else if (ytMatch) extractedUrl = ytMatch[1];
     }
 
     const updatedMediaState = {
       lineIndex: finalIdx,
-      type: (newLine.includes('[youtube]') || newLine.includes('youtu') ? 'video' : 'image') as 'image' | 'video',
+      type: (newLine.includes('[pk-visual]') ? 'visual' : (newLine.includes('[youtube]') || newLine.includes('youtu') ? 'video' : 'image')) as 'image' | 'video' | 'visual',
       url: extractedUrl,
       align: newAlign,
       size: newSize,
@@ -4205,14 +4292,16 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       setActiveSize(size);
 
       let extractedUrl = '';
+      const visualMatch = lineToCheck.match(/\[pk-visual\]\((visual_[a-f0-9]{64}\.[a-z0-9]+)\)/i);
       const imgMatch = lineToCheck.match(/!\[.*?\]\((.*?)\)/);
-      if (imgMatch) extractedUrl = imgMatch[1];
       const ytMatch = lineToCheck.match(/\[(?:youtube|video)\]\((.*?)\)/i);
-      if (ytMatch) extractedUrl = ytMatch[1];
+      if (visualMatch) extractedUrl = visualMatch[1];
+      else if (imgMatch) extractedUrl = imgMatch[1];
+      else if (ytMatch) extractedUrl = ytMatch[1];
 
       const mediaState = {
         lineIndex: mediaLineIdx,
-        type: (lineToCheck.includes('[youtube]') || lineToCheck.includes('youtu') ? 'video' : 'image') as 'image' | 'video',
+        type: (visualMatch ? 'visual' : (lineToCheck.includes('[youtube]') || lineToCheck.includes('youtu') ? 'video' : 'image')) as 'image' | 'video' | 'visual',
         url: extractedUrl,
         align,
         size,
@@ -4244,6 +4333,48 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       }
       return true;
     } catch (error: any) { showToast?.('Image could not be saved: ' + error.message, 'error'); return false; }
+  };
+
+  /** Register an uploaded/pasted file as a VS visual (or code block) at a captured anchor. */
+  const insertVisualFileAtAnchor = async (
+    anchor: { sectionId: string; base: string; start: number; end: number },
+    file: File,
+  ): Promise<boolean> => {
+    const classified = classifyByName(file.name || '', file.type || '');
+    if (!classified) { showToast?.('That file type is not supported as a visual.', 'error'); return false; }
+    if (!classified.runnable && classified.sourceKind === 'code') {
+      const text = await file.text();
+      return insertForSection(anchor, `\n${fencedCodeBlock(text, classified.language || extensionOf(file.name) || 'text')}\n`);
+    }
+    const prepared = await prepareVisualBlob({ file });
+    const id = await registerPreparedVisual(prepared, file.name || undefined);
+    return insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
+  };
+
+  const handleInsertVisualResult = async (result: VisualInsertResult): Promise<boolean> => {
+    const anchor = pendingVisualAnchorRef.current || captureInsertion();
+    pendingVisualAnchorRef.current = null;
+    flushPendingContent();
+    try {
+      if (result.type === 'visual') {
+        if (!insertForSection(anchor, `\n${buildVisualMarker(result.id, result.align, result.size)}\n`)) {
+          showToast?.('That section no longer exists, so the visual was not inserted. It is saved in your visuals vault.', 'error');
+          return false;
+        }
+        return true;
+      }
+      if (result.type === 'code') {
+        if (!insertForSection(anchor, `\n${fencedCodeBlock(result.code, result.language, result.title)}\n`)) {
+          showToast?.('That section no longer exists, so the code was not inserted.', 'error');
+          return false;
+        }
+        return true;
+      }
+      return (await handleInsertImage(result.dataUrl, result.alt, result.align, result.size)) !== false;
+    } catch (error: any) {
+      showToast?.('Visual could not be inserted: ' + error.message, 'error');
+      return false;
+    }
   };
 
   const handleAddSection = () => {
@@ -4555,12 +4686,12 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             >
               <div className="flex items-center justify-between border-b border-white/10 pb-3">
                 <div className="flex items-center gap-2">
-                  <div className={cn("w-8 h-8 rounded-xl flex items-center justify-center", activeMediaOverlay.mediaType === 'video' ? "bg-red-500/10 text-red-400" : "bg-emerald-500/10 text-emerald-400")}>
-                    {activeMediaOverlay.mediaType === 'video' ? <Youtube className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
+                  <div className={cn("w-8 h-8 rounded-xl flex items-center justify-center", activeMediaOverlay.mediaType === 'video' ? "bg-red-500/10 text-red-400" : activeMediaOverlay.mediaType === 'visual' ? "bg-violet-500/10 text-violet-400" : "bg-emerald-500/10 text-emerald-400")}>
+                    {activeMediaOverlay.mediaType === 'video' ? <Youtube className="w-4 h-4" /> : activeMediaOverlay.mediaType === 'visual' ? <Braces className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
                   </div>
                   <div>
                     <h4 className="text-sm font-bold text-text">
-                      {activeMediaOverlay.mediaType === 'video' ? 'Video Layout' : 'Image Layout'}
+                      {activeMediaOverlay.mediaType === 'video' ? 'Video Layout' : activeMediaOverlay.mediaType === 'visual' ? 'Visual Layout' : 'Image Layout'}
                     </h4>
                     <p className="text-[11px] text-text/50">Size and alignment settings</p>
                   </div>
@@ -5057,9 +5188,11 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                             "w-8 h-8 rounded-xl flex items-center justify-center shrink-0 shadow-sm border",
                             seg.media.type === 'video'
                               ? "bg-red-500/10 text-red-400 border-red-500/20"
-                              : "bg-sky-500/10 text-sky-400 border-sky-500/20"
+                              : seg.media.type === 'visual'
+                                ? "bg-violet-500/10 text-violet-400 border-violet-500/20"
+                                : "bg-sky-500/10 text-sky-400 border-sky-500/20"
                           )}>
-                            {seg.media.type === 'video' ? <Youtube className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
+                            {seg.media.type === 'video' ? <Youtube className="w-4 h-4" /> : seg.media.type === 'visual' ? <Braces className="w-4 h-4" /> : <ImageIcon className="w-4 h-4" />}
                           </div>
 
                           {/* Media preview held cleanly without noisy text */}
@@ -5073,6 +5206,21 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                               <div className="absolute inset-0 bg-black/25 flex items-center justify-center">
                                 <Play className="w-4 h-4 text-text fill-white drop-shadow" />
                               </div>
+                            </div>
+                          ) : seg.media.type === 'visual' && seg.media.visualId ? (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setViewingVisualId(seg.media!.visualId!)}
+                                className="relative rounded-xl overflow-hidden border border-violet-500/25 shrink-0 h-14 sm:h-16 aspect-video bg-black/50 flex items-center justify-center shadow-md hover:border-violet-400/60 transition-colors"
+                                title="Open visual viewer"
+                              >
+                                <span className="flex flex-col items-center gap-0.5 text-violet-300">
+                                  <MonitorPlay className="w-5 h-5" />
+                                  <span className="text-[9px] font-bold uppercase tracking-wide">{seg.media.kind || 'Visual'}</span>
+                                </span>
+                              </button>
+                              <span className="text-[11px] text-text/50 max-w-[150px] truncate hidden sm:block">{getLocalVisualMeta(seg.media.visualId)?.title || 'Visual'}</span>
                             </div>
                           ) : seg.media.type === 'image' && seg.media.url ? (
                             <div className="relative rounded-xl overflow-hidden border border-white/10 shrink-0 h-14 sm:h-16 max-w-[140px] bg-black/30 flex items-center justify-center shadow-md">
@@ -5360,15 +5508,22 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={async event => {
                   const file = event.dataTransfer.files?.[0];
-                  if (!file?.type.startsWith('image/')) return;
-                  event.preventDefault();
+                  if (!file) return;
+                  const classified = classifyByName(file.name || '', file.type || '');
+                  const isClassicImage = file.type.startsWith('image/') && file.type !== 'image/svg+xml';
+                  if (!isClassicImage && !classified) return;
+                  event.preventDefault(); event.stopPropagation();
                   const anchor = captureInsertion();
                   flushPendingContent();
                   try {
-                    const fileToUpload = await compressImageFile(file);
-                    const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
-                    insertForSection(anchor, `\n![Dropped Image](${reference}) @@center:medium@@\n`);
-                  } catch (error: any) { showToast?.('Image could not be saved: ' + error.message, 'error'); }
+                    if (isClassicImage) {
+                      const fileToUpload = await compressImageFile(file);
+                      const reference = await uploadImageFile(user?.uid || 'guest', fileToUpload, file.name);
+                      insertForSection(anchor, `\n![Dropped Image](${reference}) @@center:medium@@\n`);
+                    } else {
+                      await insertVisualFileAtAnchor(anchor, file);
+                    }
+                  } catch (error: any) { showToast?.('File could not be saved: ' + error.message, 'error'); }
                 }}
                 placeholder="Start typing your note... (Markdown and Math supported)"
                 className="textarea-edit-mode"
@@ -5813,6 +5968,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
         userId={user?.uid || 'guest'}
         onInsert={handleInsertImage}
       />
+      <VisualModal isOpen={isVisualModalOpen} onClose={() => setIsVisualModalOpen(false)} onInsert={handleInsertVisualResult} />
+      <VisualViewer visualId={viewingVisualId} onClose={() => setViewingVisualId(null)} />
     </motion.div>
   );
 }

@@ -2,6 +2,8 @@ import { marked } from 'marked';
 import { extractYouTubeId } from './youtube';
 import { resolveLocalImage } from '../utils/mediaStore';
 import { sanitizeNoteHtml } from './sanitizeNoteHtml';
+import { resolveLocalVisual, getLocalVisualMeta } from './visualsStore';
+import { isVisualId } from './visualMarker';
 
 export const getMediaLayoutStyles = (align: 'left' | 'center' | 'right', size: 'small' | 'medium' | 'large' | 'full', isVideo: boolean = false) => {
   const widthPercent = size === 'small' ? '35%' : size === 'medium' ? '65%' : size === 'large' ? '85%' : '100%';
@@ -39,10 +41,47 @@ export const renderContent = (text: string) => {
     const mathBlocks: string[] = [];
     const youtubeBlocks: string[] = [];
     const imageBlocks: string[] = [];
+    const visualBlocks: string[] = [];
 
     const getPlaceholder = () => `MATHTOKENX${mathBlocks.length}X`;
     const getYouTubePlaceholder = () => `YOUTUBETOKENX${youtubeBlocks.length}X`;
     const getImagePlaceholder = () => `IMAGETOKENX${imageBlocks.length}X`;
+    const getVisualPlaceholder = () => `VISUALTOKENX${visualBlocks.length}X`;
+
+
+    // Step 0: Extract VS visual markers ([pk-visual](visual_…) @@align-size@@).
+    // Simulations render in a sandboxed iframe (sanitizer hook enforces
+    // sandbox="allow-scripts" only); diagrams/graphs as inert <img> blobs.
+    // Until the visuals vault hydrates, a labelled placeholder keeps layout stable.
+    processedText = processedText.replace(/\[pk-visual\]\(((?:[^()]+|\([^()]*\))+)\)(?:[ \t]*@@(left|center|right)[:-](small|medium|large|full)@@)?/gi, (match, url, alignMatch, sizeMatch) => {
+      let cleanUrl = url.trim();
+      let align: 'left' | 'center' | 'right' = (alignMatch as any) || 'center';
+      let size: 'small' | 'medium' | 'large' | 'full' = (sizeMatch as any) || 'large';
+      const insideMarker = cleanUrl.match(/\s*@@(left|center|right)[:-](small|medium|large|full)@@/i);
+      if (insideMarker) {
+        if (!alignMatch) align = insideMarker[1].toLowerCase() as any;
+        if (!sizeMatch) size = insideMarker[2].toLowerCase() as any;
+        cleanUrl = cleanUrl.replace(/\s*@@(left|center|right)[:-](small|medium|large|full)@@/gi, '').trim();
+      }
+      const id = cleanUrl.toLowerCase();
+      if (!isVisualId(id)) return match;
+      const meta = getLocalVisualMeta(id);
+      const displayUrl = resolveLocalVisual(id);
+      const { widthPercent, minWidth, marginLeft, marginRight } = getMediaLayoutStyles(align, size, false);
+      const kind = meta?.kind || 'diagram';
+      const title = meta?.title || 'Visual';
+      const isSimulation = kind === 'simulation' || meta?.mime === 'text/html';
+      const inner = !meta
+        ? `<div class="w-full rounded-2xl border border-white/10 bg-black/40 flex items-center justify-center text-text/40 text-sm" style="aspect-ratio: 16/10;">Loading visual…</div>`
+        : isSimulation
+          ? `<iframe data-visual-id="${id}" src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-2xl pointer-events-auto"></iframe>`
+          : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
+      const aspectStyle = isSimulation || !meta ? 'aspect-ratio: 16/10;' : '';
+      const embedHtml = `<div class="media-embed-wrapper visual-embed-wrapper block relative rounded-2xl my-4" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-visual-kind="${kind}" data-align="${align}" data-size="${size}" style="width: ${widthPercent}; max-width: 100%; min-width: ${minWidth}; margin-left: ${marginLeft}; margin-right: ${marginRight}; ${aspectStyle}">${inner}<button type="button" class="media-adjust-trigger group/gear pointer-events-auto absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/80 hover:bg-accent hover:text-black text-white/90 border border-white/20 backdrop-blur-md flex items-center justify-center shadow-xl z-30 transition-all cursor-pointer hover:scale-110 active:scale-95" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-align="${align}" data-size="${size}" title="Adjust Visual Size & Alignment" aria-label="Adjust Visual Size & Alignment">${MEDIA_GEAR_ICON_HTML}</button></div>`;
+      const placeholder = `VISUALTOKENX${visualBlocks.length}X`;
+      visualBlocks.push(embedHtml);
+      return `\n\n${placeholder}\n\n`;
+    });
 
     // Step 0: Extract YouTube video markers
     // Format A: [youtube](URL) optional @@align-size@@
@@ -145,7 +184,7 @@ export const renderContent = (text: string) => {
     let html = marked.parse(processedText, { async: false }) as string;
 
     // Clean up <p> tags wrapping block media placeholders to maintain strict valid block hierarchy
-    html = html.replace(/<p>\s*(YOUTUBETOKENX\d+X|IMAGETOKENX\d+X)\s*<\/p>/g, '$1');
+    html = html.replace(/<p>\s*(YOUTUBETOKENX\d+X|IMAGETOKENX\d+X|VISUALTOKENX\d+X)\s*<\/p>/g, '$1');
 
     // Step 3: Loop through placeholders and re-inject math strings
     mathBlocks.forEach((rawMath, i) => {
@@ -169,9 +208,15 @@ export const renderContent = (text: string) => {
     html = html.replace(/!\[Pasted Image\]\[img_\d+\]/g, '<span class="hidden-image-ref">$&</span>');
 
     // Step 5: Responsive Horizontal Tables
-    const responsiveHtml = html.replace(/<table/g, '<div class="table-wrapper"><table').replace(/<\/table>/g, '</table></div>');
 
-    return sanitizeNoteHtml(responsiveHtml);
+    // Step 3.55 (moved): visual wrappers are re-injected BEFORE sanitizing so
+    // the DOMPurify hook can vet the iframe (sandbox="allow-scripts" only).
+    visualBlocks.forEach((embedHtml, i) => {
+      html = html.replace(`VISUALTOKENX${i}X`, () => embedHtml);
+    });
+    const withVisuals = html.replace(/<table/g, '<div class="table-wrapper"><table').replace(/<\/table>/g, '</table></div>');
+
+    return sanitizeNoteHtml(withVisuals);
   } catch (e) {
     return sanitizeNoteHtml(text);
   }

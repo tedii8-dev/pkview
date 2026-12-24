@@ -809,3 +809,283 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert }: ImageModalProp
 
 // Media Layout Helper
 
+
+/* ------------------------------------------------------------------ */
+/* VS Visual modal: diagrams, graphs & code-made simulations.          */
+/* Mirrors ImageModal (upload tab + sizing presets + anchored insert   */
+/* in the parent) and adds a paste-code tab. Browser-runnable code     */
+/* (HTML/SVG/JS/CSS/JSON) becomes a sandboxed visual; images route     */
+/* through the classic image pipeline; other languages insert as a     */
+/* fenced code block (shown, never executed).                          */
+/* ------------------------------------------------------------------ */
+
+import { Braces } from 'lucide-react';
+import { blobToDataUrl } from '../utils/mediaStore';
+import { registerPreparedVisual } from '../lib/visualsStore';
+import {
+  prepareVisualBlob, classifyByName, detectVisualFromText, extensionOf,
+  type VisualKind,
+} from '../lib/visualMarker';
+
+export type VisualInsertResult =
+  | { type: 'visual'; id: string; kind: VisualKind; title: string; align: MediaAlign; size: MediaSize }
+  | { type: 'code'; code: string; language: string; title: string }
+  | { type: 'image'; dataUrl: string; alt: string; align: MediaAlign; size: MediaSize };
+
+interface VisualModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onInsert: (result: VisualInsertResult) => Promise<boolean> | boolean | void;
+}
+
+const VISUAL_ACCEPT = '.html,.htm,.svg,.js,.mjs,.cjs,.css,.json,.png,.jpg,.jpeg,.webp,.gif,.avif,.bmp,.txt,.md,.xml,.csv,.py,.java,.c,.cpp,.cc,.cxx,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sh,.ts,.tsx,.jsx,.mts,.cts,.sql,.lua,.r,.jl,.m,.mm,.pl,.hs,.dart,.scala,.groovy,.ps1,.wasm';
+
+export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => {
+  const [tab, setTab] = useState<'upload' | 'paste'>('upload');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [title, setTitle] = useState('');
+  const [codeText, setCodeText] = useState('');
+  const [align, setAlign] = useState<MediaAlign>('center');
+  const [size, setSize] = useState<MediaSize>('large');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setTab('upload'); setSelectedFile(null); setTitle(''); setCodeText('');
+      setAlign('center'); setSize('large'); setBusy(false); setError(null);
+    }
+  }, [isOpen]);
+
+  const fileClassified = selectedFile ? classifyByName(selectedFile.name, selectedFile.type) : null;
+  const pasteClassified = React.useMemo(
+    () => (codeText.trim() ? detectVisualFromText(codeText) : null),
+    [codeText],
+  );
+
+  const describe = (kind: string, runnable: boolean, language?: string) =>
+    runnable
+      ? (kind === 'svg' ? 'Diagram — zoomable SVG' : kind === 'js' ? 'Simulation — runs in a sandbox' : kind === 'css' ? 'Visual — CSS preview in a sandbox' : kind === 'json' ? 'Data visual — formatted JSON' : 'Simulation — interactive, sandboxed')
+      : kind === 'image'
+        ? 'Image — inserted with the classic image settings'
+        : `Code (${language || 'text'}) — inserted as a code block (browsers cannot run it directly)`;
+
+  const handleFile = (file: File) => {
+    setError(null);
+    if (file.size > 25 * 1024 * 1024) { setError('That file exceeds the 25 MB limit.'); return; }
+    setSelectedFile(file);
+    if (!title.trim()) setTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '));
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    const file = e.dataTransfer.files?.[0];
+    if (file) handleFile(file);
+  };
+
+  const finish = async (result: VisualInsertResult) => {
+    const ok = await onInsert(result);
+    if (ok !== false) onClose();
+    else setError('The visual could not be inserted at the cursor — the section may have changed. Try again.');
+  };
+
+  const handleSubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      if (tab === 'paste') {
+        const text = codeText;
+        if (!text.trim()) return;
+        const classified = detectVisualFromText(text);
+        if (!classified.runnable) {
+          await finish({ type: 'code', code: text, language: classified.language || 'text', title: title.trim() });
+          return;
+        }
+        const prepared = await prepareVisualBlob({ text, title: title.trim() || 'Pasted visual' });
+        const id = await registerPreparedVisual(prepared, 'pasted-visual');
+        await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
+        return;
+      }
+      if (!selectedFile) return;
+      const classified = classifyByName(selectedFile.name, selectedFile.type);
+      if (!classified) { setError('That file type is not supported. Use HTML, SVG, JS, CSS, JSON or an image.'); return; }
+      if (classified.sourceKind === 'image') {
+        if (selectedFile.size > 12 * 1024 * 1024) { setError('That image is large — insert it with the Image button instead so it is compressed properly.'); return; }
+        const compressed = await compressImageFile(selectedFile);
+        const dataUrl = await blobToDataUrl(compressed);
+        await finish({ type: 'image', dataUrl, alt: title.trim() || selectedFile.name.replace(/\.[^/.]+$/, ''), align, size });
+        return;
+      }
+      if (!classified.runnable) {
+        const text = await selectedFile.text();
+        await finish({ type: 'code', code: text, language: classified.language || extensionOf(selectedFile.name) || 'text', title: title.trim() });
+        return;
+      }
+      const prepared = await prepareVisualBlob({ file: selectedFile, title: title.trim() || undefined });
+      const id = await registerPreparedVisual(prepared, selectedFile.name);
+      await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
+    } catch (err: any) {
+      setError(err?.message || 'The visual could not be saved. Please try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeClassified = tab === 'upload' ? fileClassified : pasteClassified;
+  const submitDisabled = busy || (tab === 'upload' ? !selectedFile : !codeText.trim());
+
+  return (
+    <AnimatePresence>
+      {isOpen && (
+        <div
+          className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+          style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)' }}
+          onClick={onClose}
+        >
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95, y: 20 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.95, y: 20 }}
+            className="w-full max-w-lg bg-surface border border-white/10 rounded-3xl p-6 shadow-2xl relative overflow-hidden max-h-[92dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog" aria-modal="true" aria-label="Insert visual"
+          >
+            <button onClick={onClose} className="absolute top-5 right-5 text-text/40 hover:text-text transition-colors p-1 rounded-lg hover:bg-white/5" aria-label="Close">
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 rounded-2xl bg-violet-500/10 border border-violet-500/20 flex items-center justify-center text-violet-300">
+                <Braces className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-xl font-bold text-text">Insert Visual <span className="text-[11px] font-sans font-bold align-middle px-1.5 py-0.5 rounded-md bg-violet-500/15 border border-violet-500/25 text-violet-300">VS</span></h3>
+                <p className="text-xs text-text/50">Diagrams, graphs &amp; simulations made by code — upload, drop or paste</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-1 bg-white/5 rounded-2xl border border-white/10 mb-4" role="tablist" aria-label="Visual input method">
+              <button type="button" role="tab" aria-selected={tab === 'upload'} onClick={() => setTab('upload')} className={cn("py-2 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-2", tab === 'upload' ? "bg-accent text-on-accent shadow-md" : "text-text/60 hover:text-text")}>
+                <Upload className="w-3.5 h-3.5" /> Upload File
+              </button>
+              <button type="button" role="tab" aria-selected={tab === 'paste'} onClick={() => setTab('paste')} className={cn("py-2 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-2", tab === 'paste' ? "bg-accent text-on-accent shadow-md" : "text-text/60 hover:text-text")}>
+                <FileText className="w-3.5 h-3.5" /> Paste Code
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              {tab === 'upload' ? (
+                <div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={VISUAL_ACCEPT}
+                    onChange={(e) => { if (e.target.files?.[0]) handleFile(e.target.files[0]); e.target.value = ''; }}
+                    className="hidden"
+                  />
+                  {!selectedFile ? (
+                    <div
+                      onClick={() => fileInputRef.current?.click()}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={handleDrop}
+                      className="border-2 border-dashed border-white/10 hover:border-violet-400/50 rounded-2xl p-6 text-center cursor-pointer transition-all hover:bg-white/5 flex flex-col items-center justify-center gap-2"
+                    >
+                      <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-text/40"><Upload className="w-5 h-5" /></div>
+                      <p className="text-sm font-medium text-text">Click, drag &amp; drop, or paste a file here</p>
+                      <p className="text-xs text-text/40">HTML · SVG · JS · CSS · JSON · images · any code file (≤25 MB)</p>
+                    </div>
+                  ) : (
+                    <div className="relative rounded-2xl border border-white/10 bg-black/40 p-3 flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-violet-500/10 border border-violet-500/20 flex items-center justify-center text-violet-300 shrink-0"><Braces className="w-4.5 h-4.5" /></div>
+                      <div className="flex-1 min-w-0 text-left">
+                        <p className="text-xs font-medium text-text truncate">{selectedFile.name}</p>
+                        <p className="text-[11px] text-text/40">{(selectedFile.size / 1024).toFixed(1)} KB{fileClassified ? ` · ${describe(fileClassified.sourceKind, fileClassified.runnable, fileClassified.language)}` : ''}</p>
+                      </div>
+                      <button type="button" onClick={() => setSelectedFile(null)} className="p-1.5 rounded-lg hover:bg-white/10 text-text/40 hover:text-red-400 transition-colors mr-1" aria-label="Remove selected file"><X className="w-4 h-4" /></button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-text/60 mb-2" htmlFor="vs-paste-code">Code (HTML, SVG, JS, CSS, JSON…)</label>
+                  <textarea
+                    id="vs-paste-code"
+                    autoFocus
+                    value={codeText}
+                    onChange={(e) => setCodeText(e.target.value)}
+                    onPaste={(e) => {
+                      const file = e.clipboardData?.files?.[0];
+                      if (file) { e.preventDefault(); setTab('upload'); handleFile(file); }
+                    }}
+                    placeholder={'Paste code here — e.g. a full HTML simulation, an <svg> diagram, JS or CSS…'}
+                    className="w-full h-44 bg-white/5 border border-white/10 focus:border-accent rounded-2xl px-4 py-3 text-sm font-mono outline-none transition-all placeholder:text-text/30 text-text resize-y"
+                    spellCheck={false}
+                  />
+                  {pasteClassified && codeText.trim() && (
+                    <p className="text-[11px] text-violet-300/90 mt-1.5 flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Detected: {describe(pasteClassified.sourceKind, pasteClassified.runnable, pasteClassified.language)}</p>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-text/60 mb-2" htmlFor="vs-title">Title</label>
+                <input
+                  id="vs-title"
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="e.g. Wave packet simulator"
+                  className="w-full bg-white/5 border border-white/10 focus:border-accent rounded-2xl px-4 py-2.5 text-sm outline-none transition-all placeholder:text-text/30 text-text"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-text/60 mb-2">Alignment</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['left', 'center', 'right'] as const).map(al => (
+                    <button key={al} type="button" onClick={() => setAlign(al)} className={cn("py-2 px-3 rounded-xl border text-xs font-semibold transition-all flex items-center justify-center gap-2 capitalize", align === al ? "bg-accent text-on-accent border-accent" : "bg-white/5 border-white/10 text-text/70 hover:bg-white/10 hover:text-text")}>
+                      {al === 'left' ? <AlignLeft className="w-4 h-4" /> : al === 'center' ? <AlignCenter className="w-4 h-4" /> : <AlignRight className="w-4 h-4" />}
+                      {al}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-text/60 mb-2">Display Size</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {(['small', 'medium', 'large', 'full'] as const).map(s => (
+                    <button key={s} type="button" onClick={() => setSize(s)} className={cn("py-2 px-3 rounded-xl border text-xs font-semibold transition-all flex flex-col items-center gap-0.5 capitalize", size === s ? "bg-accent text-on-accent border-accent shadow-md shadow-accent/10" : "bg-white/5 border-white/10 text-text/70 hover:bg-white/10 hover:text-text")}>
+                      <span>{s}</span>
+                      <span className={cn("text-[10px]", size === s ? "text-on-accent/70" : "text-text/40")}>{s === 'small' ? '35%' : s === 'medium' ? '65%' : s === 'large' ? '85%' : '100%'}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {activeClassified && !activeClassified.runnable && activeClassified.sourceKind === 'code' && (
+                <p className="text-[11px] text-text/45 leading-relaxed">Languages run only if the browser can run them (HTML/JS/CSS/SVG). Other code is inserted as a readable code block — nothing is executed.</p>
+              )}
+
+              {error && (
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-center gap-2" role="alert">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-3 pt-3 border-t border-white/10">
+                <button type="button" onClick={onClose} className="px-5 py-2.5 rounded-xl hover:bg-white/5 text-text/70 hover:text-text transition-colors text-sm font-medium">Cancel</button>
+                <button type="submit" disabled={submitDisabled} className="px-6 py-2.5 rounded-xl bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-30 disabled:cursor-not-allowed transition-all text-sm font-bold flex items-center gap-2 shadow-lg shadow-accent/10">
+                  {busy ? (<><Loader2 className="w-4 h-4 animate-spin" /> Inserting…</>) : (<><Braces className="w-4 h-4" /> Insert Visual</>)}
+                </button>
+              </div>
+            </form>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+};

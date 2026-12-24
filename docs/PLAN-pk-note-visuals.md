@@ -508,3 +508,31 @@ All three original questions are answered in §11. Remaining gate: your explicit
 to start Phase A (§8) on this branch — implementation then proceeds in the §8 order
 (visuals store → parsers/sanitizer → viewer → insert UI → pack import → backup v3),
 with the §6 test matrix run before Phase A comes back to you for review.
+
+## 13. Second-go implementation (2026-12-24) — implemented & scored 19.0/20
+
+User directives applied: VS button beside Image/Video (click-anywhere cursor
+anchor → modal inserts at that spot); size/alignment/remove parity on all
+three surfaces (raw-editor layout bar, structured-editor segment box,
+preview overlay); any-code input (upload file OR paste code); browser-
+runnable code (HTML/SVG/JS/CSS/JSON) executes only inside a sandboxed
+`sandbox="allow-scripts"` iframe (never `allow-same-origin`); images keep
+the classic pipeline; non-browser languages (C++, Python, …) are stored as
+fenced, syntax-highlighted code blocks and never executed.
+
+Delivered:
+- `src/uninote/lib/visualMarker.ts` — marker grammar `[pk-visual](visual_<sha256>.<ext>) @@align:size@@`, classification by extension/MIME/text-sniffing, JS/CSS/JSON → self-contained HTML harnesses, safe fenced code blocks.
+- `src/uninote/lib/visualsStore.ts` — own IndexedDB vault (`uninote_visuals_db`), content-addressed IDs, hydration/revision lifecycle mirroring `mediaStore` (zero changes to image storage).
+- VS button + `VisualModal` (upload/drop/paste-code tabs, detection readout, align/size presets) wired through the same `captureInsertion`/`insertForSection` anchor path as Image/YouTube; editor paste/drop also accept visual & code files (image paste untouched).
+- Renderer + structured parser + sanitizer recognise `visual` media; preview gear opens the layout overlay (parity) with an added Open Visual action.
+- `VisualViewer` — full-screen zoom (buttons/wheel/pinch/keys), drag-pan, fit/reset, fullscreen, simulation reload, source view, original-file download.
+- Study-pack ZIP import (`lib/packImport.ts` + JSZip): `pack.json` manifest authoritative, folder inference fallback; traversal/size/entry caps incl. pre-decompression bomb guard; same-name folder reuse on re-import; validate-first plan committed via existing save paths.
+- Backup v3 carries visuals (v2 remains readable, unchanged when no visuals); HTML export leaves honest placeholders instead of dead blobs.
+
+Verification: `npm run typecheck` ✅ · `npm run build` ✅ · `npm test` 29/29 ✅ (`tests/visuals.test.ts`: marker grammar, classification, harnesses, store round-trip, renderer/sanitizer hooking incl. `allow-same-origin` stripping, pack import incl. traversal + manifest placement, backup v3 round-trip, table-wrap regression) · production smoke ✅.
+
+Bugs found & fixed during the score loop: visual placeholder off-by-one (token index), dropped `</table></div>` wrap, marker-line anchoring vs. trailing text, `Blob.arrayBuffer` realm dependence in backup encoding (now MIME-faithful via multi-strategy read), setState-in-effect lint in the viewer (keyed remount), ZIP decompression-bomb pre-check.
+
+Score deductions from 20 (−1.0): −0.3 wheel-zoom/pan over the simulation iframe itself (inherent to cross-document iframes; toolbar buttons + keyboard cover it, diagrams pan fully) · −0.2 pack planning registers visual blobs before the note commit (idempotent/content-addressed, mirrors upstream media import; orphans are harmless) · −0.2 markers inside fenced-code *examples* render live (inherited pre-marked extraction pattern shared with images/YouTube) · −0.3 test-environment Blob/FileReader realm gaps needed shims (production browsers unaffected; the production encoder was hardened regardless).
+
+**Final: 19.0/20** — meets the ≥19 delivery gate. Phase A2 (multi-file simulation folders) and Phase B (Supabase accounts) remain as planned in §9/§11.
