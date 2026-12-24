@@ -57,6 +57,17 @@ export const renderContent = (text: string) => {
       return `\n\nFENCETOKENX${fenceBlocks.length - 1}X\n\n`;
     });
 
+    // Park display math BEFORE media extraction so markers used as literal
+    // examples inside $$...$$ / \[...\] / \begin{...} stay math, not embeds
+    // (keeps preview aligned with the math-aware structured editor parser).
+    for (const mathRe of [/\$\$([\s\S]+?)\$\$/g, /\\begin\{([\s\S]+?)\}([\s\S]+?)\\end\{\1\}/g, /\\\[([\s\S]+?)\\\]/g]) {
+      processedText = processedText.replace(mathRe, match => {
+        const id = getPlaceholder();
+        mathBlocks.push(match);
+        return id;
+      });
+    }
+
     // Step 0: Extract VS visual markers ([pk-visual](visual_…) @@align-size@@).
     // Simulations render in a sandboxed iframe (sanitizer hook enforces
     // sandbox="allow-scripts" only); diagrams/graphs as inert <img> blobs.
@@ -199,6 +210,9 @@ export const renderContent = (text: string) => {
     // Clean up <p> tags wrapping block media placeholders to maintain strict valid block hierarchy
     html = html.replace(/<p>\s*(YOUTUBETOKENX\d+X|IMAGETOKENX\d+X|VISUALTOKENX\d+X)\s*<\/p>/g, '$1');
 
+    // Strip stray alignment suffixes from prose only, preserving literal examples in math.
+    html = html.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '');
+
     // Step 3: Loop through placeholders and re-inject math strings
     mathBlocks.forEach((rawMath, i) => {
       html = html.replace(`MATHTOKENX${i}X`, () => escapeAttribute(rawMath));
@@ -213,9 +227,6 @@ export const renderContent = (text: string) => {
     imageBlocks.forEach((imgHtml, i) => {
       html = html.replace(`IMAGETOKENX${i}X`, () => imgHtml);
     });
-
-    // Step 3.7: Clean any stray @@align-size@@ markers from text
-    html = html.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '');
 
     // Step 4: Hide leaked image references if any
     html = html.replace(/!\[Pasted Image\]\[img_\d+\]/g, '<span class="hidden-image-ref">$&</span>');

@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { extractYouTubeId } from '../lib/youtube';
-import { uploadImageFile } from '../firebase';
+import { uploadImageFile } from '../supabase';
 import { compressImageFile, resolveLocalImage } from '../utils/mediaStore';
 
 /** Modal components extracted from App.tsx (behaviour unchanged). */

@@ -1,9 +1,9 @@
-import type { Note, Folder } from '../firebase';
+import type { Note, Folder } from '../supabase';
 import { getMediaReferences } from './mediaPromotion';
 import { dataUrlToBlob } from '../utils/mediaStore';
 import { dataUrlToBlobGeneral } from './visualsStore';
 import { getVisualReferences, isVisualId } from './visualMarker';
-export interface VaultVisual { mime: string; kind: string; title: string; dataUrl: string }
+export interface VaultVisual { mime: string; kind: string; title: string; dataUrl: string; sourceKind?: string; filename?: string; sourceText?: string }
 export interface VaultBackup { format: 'uninote-vault'; version: 2 | 3; exportedAt: number; notes: Note[]; folders: Folder[]; media: Record<string, string>; visuals?: Record<string, VaultVisual> }
 export interface ImportPlan { notes: Note[]; folders: Folder[]; media: Record<string, string>; visuals: Record<string, VaultVisual> }
 const object = (value: any) => value && typeof value === 'object' && !Array.isArray(value);
@@ -58,7 +58,14 @@ export function planVaultImport(input: unknown, destination: string, makeId: () 
         if (!allowedMimes.has(mime) || !['simulation', 'diagram', 'graph'].includes(kind)) throw new Error('Invalid visuals archive entry');
         const { blob } = dataUrlToBlobGeneral(value.dataUrl);
         if (blob.size > 25 * 1024 * 1024) throw new Error('Archived visual exceeds 25 MB');
-        visuals[id.toLowerCase()] = { mime, kind, title: string(value.title, 'Visual').slice(0, 200), dataUrl: value.dataUrl };
+        const allowedSources = new Set(['html', 'svg', 'js', 'css', 'json', 'image', 'code']);
+        const sourceKind = typeof value.sourceKind === 'string' && allowedSources.has(value.sourceKind) ? value.sourceKind : undefined;
+        visuals[id.toLowerCase()] = {
+          mime, kind, title: string(value.title, 'Visual').slice(0, 200), dataUrl: value.dataUrl,
+          ...(sourceKind ? { sourceKind } : {}),
+          ...(typeof value.filename === 'string' ? { filename: value.filename.slice(0, 260) } : {}),
+          ...(typeof value.sourceText === 'string' ? { sourceText: value.sourceText.slice(0, 2_000_000) } : {}),
+        };
       }
     }
   } else throw new Error('Expected a note, note array or vault backup');
@@ -95,7 +102,7 @@ export function planVaultImport(input: unknown, destination: string, makeId: () 
 export async function createVaultBackup(
   notes: Note[], folders: Folder[],
   readBlob: (id: string) => Promise<Blob | null>,
-  readVisual?: (id: string) => Promise<{ blob: Blob; kind: string; title: string; mime: string } | null>,
+  readVisual?: (id: string) => Promise<{ blob: Blob; kind: string; title: string; mime: string; sourceKind?: string; filename?: string; sourceText?: string } | null>,
 ): Promise<VaultBackup> {
   const media: Record<string, string> = {};
   const visuals: Record<string, VaultVisual> = {};
@@ -114,7 +121,7 @@ export async function createVaultBackup(
     const mime = (rec.blob.type || rec.mime || 'application/octet-stream').toLowerCase();
     bytes += Math.ceil(rec.blob.size / 3) * 4 + id.length + mime.length + 128;
     if (bytes > 50 * 1024 * 1024 - 1024) throw new Error('Portable backup exceeds 50 MB. Export fewer notes or individual sections instead.');
-    visuals[id] = { mime, kind: rec.kind || 'diagram', title: rec.title || 'Visual', dataUrl: await blobDataUrl(rec.blob, mime) };
+    visuals[id] = { mime, kind: rec.kind || 'diagram', title: rec.title || 'Visual', dataUrl: await blobDataUrl(rec.blob, mime), ...(rec.sourceKind ? { sourceKind: rec.sourceKind } : {}), ...(rec.filename ? { filename: rec.filename } : {}), ...(rec.sourceText ? { sourceText: rec.sourceText } : {}) };
   }
   const hasVisuals = Object.keys(visuals).length > 0;
   return { format: 'uninote-vault', version: hasVisuals ? 3 : 2, exportedAt: Date.now(), notes: structuredClone(notes), folders: structuredClone(folders), media, ...(hasVisuals ? { visuals } : {}) };

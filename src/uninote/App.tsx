@@ -21,16 +21,17 @@ import { renderContent, getMediaLayoutStyles } from './lib/renderContent';
 import { canMoveFolder, getFolderAncestors, collectFolderIds } from './lib/folderGraph';
 import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, ChangeEvent, ClipboardEvent } from 'react';
 import {
-  getFirebaseAuth, observeAuth, signInWithGoogle, completeRedirectSignIn, logout, retryAccountSync, preflightGoogleAuth, googleAuthDiagnostic,
-  createFolder, renameFolder, deleteFolderRecursive, getAllFolders, moveFolder, Folder,
-  getAllNotes, createNote, updateNote, deleteNote, Note, NoteSection,
-  uploadImageFile, saveNoteDirect, saveFolderDirect, registerUserDoc, getTimestampMs, saveVaultMediaToFirestore, checkMediaHealth, fetchVaultMediaFromFirestore, pendingMediaUploads, restoreDeletedNote
-} from './firebase';
+  getSupabaseAuth, observeAuth, signInWithEmail, signUpWithEmail, completeRedirectSignIn, logout, retryAccountSync,
+  createFolder, renameFolder, deleteFolderRecursive, getAllFolders, moveFolder, uploadVaultBlob, uploadVaultVisual,
+  getAllNotes, createNote, updateNote, deleteNote,
+  uploadImageFile, saveNoteDirect, saveFolderDirect, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote,
+  type AuthUser, type Folder, type Note, type NoteSection,
+} from './supabase';
 import {
   loadGuestFolders, saveGuestFolders, loadGuestNotes, saveGuestNotes, resetGuestDemoData,
   isDemoNoteModified, isDemoFolderModified
 } from './demoData';
-import { User } from 'firebase/auth';
+import { AuthModal, type AuthSubmitResult } from './components/AuthModal';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   LogIn, LogOut, LayoutDashboard, Home, User as UserIcon, Loader2,
@@ -47,7 +48,7 @@ import { cn } from './lib/utils';
 import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
-import { getLocalVisualRecord, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
+import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
 import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf } from './lib/visualMarker';
 import { planPackImport, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
 import { useVisualRevision } from './hooks/useVisualRevision';
@@ -98,8 +99,19 @@ const normalizeNote = (note: Partial<Note>): Note => {
   };
 };
 
+const readVisualForBackup = async (uid: string | undefined, visualId: string) => {
+  const rec = await getLocalVisualRecord(visualId);
+  if (rec) return { blob: rec.blob, kind: rec.kind, title: rec.title, mime: rec.mime, sourceKind: rec.sourceKind, filename: rec.filename, sourceText: rec.sourceText };
+  if (!uid) return null;
+  const cloud = await fetchVaultBlobFromCloud(uid, visualId);
+  return cloud ? {
+    blob: cloud.blob, kind: cloud.kind || 'diagram', title: cloud.title || 'Visual',
+    mime: cloud.mime, sourceKind: cloud.sourceKind || 'html', filename: cloud.filename,
+  } : null;
+};
+
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
   const accountUidRef = useRef<string | null | undefined>(undefined);
   const authEpochRef = useRef(0);
   const parentIdRef = useRef<string | null>(null);
@@ -157,7 +169,7 @@ export default function App() {
   // Navigation State
   const [allFolders, setAllFolders] = useState<Folder[]>(() => {
     try {
-      const u = getFirebaseAuth().currentUser;
+      const u = getSupabaseAuth().currentUser;
       return loadGuestFolders(u?.uid);
     } catch {
       return loadGuestFolders();
@@ -167,7 +179,7 @@ export default function App() {
   const [notes, setNotes] = useState<Note[]>([]);
   const [allVaultNotes, setAllVaultNotes] = useState<Note[]>(() => {
     try {
-      const u = getFirebaseAuth().currentUser;
+      const u = getSupabaseAuth().currentUser;
       return loadGuestNotes(u?.uid).map(normalizeNote);
     } catch {
       return loadGuestNotes().map(normalizeNote);
@@ -339,7 +351,7 @@ export default function App() {
       }
     } catch (err) {
       if (!isCurrent()) return;
-      console.warn("Firestore fetch error, falling back to local vault:", err);
+      console.warn("Cloud fetch error, falling back to local vault:", err);
       const allFolderData = loadGuestFolders(uid);
       setAllFolders(allFolderData);
       const allUserNotes = loadGuestNotes(uid).map(normalizeNote);
@@ -587,7 +599,6 @@ export default function App() {
   useEffect(() => {
     const guard = authTransitionGuard();
     let disposed = false;
-    void preflightGoogleAuth();
     void completeRedirectSignIn().then(({ error }) => { if (error && !disposed) setError(error); }).catch(() => undefined);
     const unsubscribe = observeAuth(async currentUser => {
       const stillCurrent = guard.change(currentUser?.uid || null);
@@ -674,12 +685,12 @@ export default function App() {
     return () => { disposed = true; guard.invalidate(); unsubscribe(); window.removeEventListener('online', reconnect); };
   }, [fetchItems]);
 
-  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
   const migrateGuestDataToUser = async (
     uid: string, guestFolders: Folder[], guestNotes: Note[], email?: string | null, displayName?: string | null
   ) => {
-    if (getFirebaseAuth().currentUser?.uid !== uid) throw new Error('Account changed');
+    if (getSupabaseAuth().currentUser?.uid !== uid) throw new Error('Account changed');
     await registerUserDoc(uid, email || '', displayName || undefined);
     // A guest item may be claimed by one account only. Never copy account edits back to Guest.
     const readClaims = (): Record<string, string> => { try { return JSON.parse(readLocalValue('uninote_guest_claims') || '{}'); } catch { return {}; } };
@@ -711,27 +722,47 @@ export default function App() {
     const localBlobs = await getAllLocalMediaBlobs().catch(() => []);
     let failedMedia = 0;
     for (const item of localBlobs) {
-      try { await saveVaultMediaToFirestore(uid, item.id, item.blob, item.filename); }
+      try { await uploadVaultBlob(uid, item.id, { blob: item.blob, mime: item.blob.type, filename: item.filename }); }
       catch { failedMedia++; }
     }
+    const localVisuals = await getAllLocalVisualRecords().catch(() => []);
+    let failedVisuals = 0;
+    for (const rec of localVisuals) {
+      try {
+        await uploadVaultVisual(uid, rec.id, {
+          blob: rec.blob, mime: rec.mime, filename: rec.filename,
+          kind: rec.kind, sourceKind: rec.sourceKind, title: rec.title,
+        });
+      } catch { failedVisuals++; }
+    }
     if (failedMedia) showToast(`${failedMedia} image(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
+    if (failedVisuals) showToast(`${failedVisuals} visual(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
   };
 
-  const handleSignIn = async () => {
+  const handleAuthSubmit = async (mode: 'signin' | 'signup', email: string, password: string): Promise<AuthSubmitResult> => {
     editorFlushRef.current?.();
-    setIsSigningIn(true);
     setError(null);
     try {
-      const signedInUser = await signInWithGoogle(); // The observer is the sole owner of migration and account transitions.
-      if (!signedInUser) { showToast('Taking you to Google sign-in…', 'info'); return; } // Redirect flow (installed app): page is leaving.
-      showToast('Signed in. Loading your account and syncing pending changes.', 'success');
+      const nextUser = mode === 'signin'
+        ? await signInWithEmail(email, password)
+        : await signUpWithEmail(email, password);
+      // The auth observer owns account transitions and guest migration.
+      if (nextUser) showToast(mode === 'signin' ? 'Signed in. Loading your cloud vault…' : 'Account created. Loading your cloud vault…', 'success');
+      else showToast('Account created. Check your email to confirm, then sign in.', 'success');
+      return { ok: true };
     } catch (err: any) {
-      if (err?.code === 'auth/popup-blocked') setError('Sign-in popup was blocked. Open Pk-Note in a new tab and retry.');
-      else if (['auth/popup-closed-by-user', 'auth/cancelled-popup-request'].includes(err?.code)) setError(null);
-      else if (err?.code === 'auth/unauthorized-domain') setError(googleAuthDiagnostic().message);
-      else if (err?.code === 'auth/network-request-failed') setError('Google sign-in could not reach Firebase. Check your connection; local notes are unchanged.');
-      else setError(`Sign-in failed: ${err?.message || 'Please retry.'}`);
-    } finally { setIsSigningIn(false); }
+      const raw = String(err?.message || err || '');
+      const friendly = /invalid login credentials|invalid email or password/i.test(raw)
+        ? 'Incorrect email or password.'
+        : /email not confirmed/i.test(raw)
+          ? 'Confirm your email address first, then sign in.'
+          : /user already registered/i.test(raw)
+            ? 'An account with this email already exists. Try signing in.'
+            : /password should be at least/i.test(raw)
+              ? 'Password must be at least 6 characters.'
+              : raw || 'Authentication failed. Please try again.';
+      return { ok: false, error: friendly };
+    }
   };
 
   const handleSignOut = async () => {
@@ -1295,7 +1326,7 @@ export default function App() {
       return;
     }
 
-    // 3. For logged-in users, sync to Firestore
+    // 3. For signed-in users, sync to Supabase
     setSyncStatus('syncing');
     try {
       const savedDoc = await saveNoteDirect(user.uid, updatedNote);
@@ -1336,10 +1367,7 @@ export default function App() {
     try {
       const current = loadGuestNotes(user?.uid);
       const notes = exportTarget.notes.map(note => current.find(item => item.id === note.id) || note).map(note => exportCurrentOnly && exportTarget.sectionIndex !== undefined ? { ...note, sections: [note.sections[exportTarget.sectionIndex]] } : note);
-      const backup = await createVaultBackup(notes, exportTarget.folders, async id => (await getLocalMediaBlob(id)) || (user ? fetchVaultMediaFromFirestore(user.uid, id) : null), async (visualId: string) => {
-        const rec = await getLocalVisualRecord(visualId);
-        return rec ? { blob: rec.blob, kind: rec.kind, title: rec.title, mime: rec.mime } : null;
-      });
+      const backup = await createVaultBackup(notes, exportTarget.folders, async id => (await getLocalMediaBlob(id)) || (user ? (await fetchVaultBlobFromCloud(user.uid, id))?.blob || null : null), async (visualId: string) => readVisualForBackup(user?.uid, visualId));
       const content = format === 'json' ? JSON.stringify(backup) : format === 'md' ? backupMarkdown(backup) : backupHtml(backup);
       if (new TextEncoder().encode(content).length > 50 * 1024 * 1024) throw new Error('Export exceeds 50 MB. Export fewer notes or individual sections.');
       const filename = `${exportTarget.title}.${format}`.replace(/[\\/:*?"<>|]/g, '_');
@@ -1376,7 +1404,8 @@ export default function App() {
         const { blob } = dataUrlToBlobGeneral(entry.dataUrl);
         await registerLocalVisual(blob, {
           kind: (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph',
-          mime: entry.mime, sourceKind: 'html', title: entry.title || 'Visual',
+          mime: entry.mime, sourceKind: (entry.sourceKind || 'html') as 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code',
+          title: entry.title || 'Visual', filename: entry.filename, sourceText: entry.sourceText,
         }).catch(() => undefined);
       }
       let missingImages = 0;
@@ -1493,18 +1522,18 @@ export default function App() {
       return;
     }
 
-    // Step 2: For signed-in users, sync to Google Cloud account
+    // Step 2: For signed-in users, sync to the cloud account
     setSyncStatus('syncing');
     try {
-      // First save immediately to Firestore
+      // First save immediately to Supabase
       await saveNoteDirect(user.uid, keptNote);
       if (accountUidRef.current !== user.uid) return;
       setSyncStatus('synced');
-      showToast(`"${keptNote.title}" permanently saved to your Google account!`, "success");
+      showToast(`"${keptNote.title}" permanently saved to your cloud account!`, "success");
 
     } catch (err: any) {
       if (accountUidRef.current !== user.uid) return;
-      console.warn("Could not save to Cloud Firestore immediately:", err);
+      console.warn("Could not save to Supabase immediately:", err);
       setSyncStatus('local');
       showToast(`"${keptNote.title}" kept in vault (saved locally)`, "info");
     }
@@ -1547,11 +1576,11 @@ export default function App() {
       return;
     }
 
-    // Step 2: Persist to Google Cloud account
+    // Step 2: Persist to the Supabase cloud account
     try {
       await saveNoteDirect(user.uid, keptNote);
       if (accountUidRef.current !== user.uid) return;
-      showToast(`"${keptNote.title}" saved to your Google account!`, "success");
+      showToast(`"${keptNote.title}" saved to your cloud account!`, "success");
 
     } catch (err) {
       if (accountUidRef.current !== user.uid) return;
@@ -1609,17 +1638,12 @@ export default function App() {
                 {!user && (
                   <button
                     type="button"
-                    onClick={handleSignIn}
-                    disabled={isSigningIn}
+                    onClick={() => setIsAuthModalOpen(true)}
                     className="hidden sm:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-text font-medium text-xs transition-all cursor-pointer"
-                    title="Sign in with Google"
+                    title="Sign in to Pk-Note"
                   >
-                    {isSigningIn ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <LogIn className="w-3.5 h-3.5" />
-                    )}
-                    <span>{isSigningIn ? "Signing in..." : "Sign in"}</span>
+                    <LogIn className="w-3.5 h-3.5" />
+                    <span>Sign in</span>
                   </button>
                 )}
 
@@ -1655,7 +1679,6 @@ export default function App() {
                 const url = URL.createObjectURL(new Blob([readLocalValue(`uninote_conflicts_${user.uid}`) || '[]'], { type: 'application/json' }));
                 const link = document.createElement('a'); link.href = url; link.download = 'uninote-conflict-backup.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
               }}>Download conflict backup</button>}
-              <a className="ml-3 underline" href="https://console.firebase.google.com/project/steadfast-rigging-g2w8r/firestore" target="_blank" rel="noopener noreferrer">Firestore console</a>
             </div>}
             {pendingMediaWrites > 0 && <div role="status" className="my-3 p-3 rounded-xl bg-accent/10 text-text text-sm">Saving image locally… Wait before closing this tab.</div>}
             {storageWarning && (
@@ -1669,7 +1692,7 @@ export default function App() {
               <div className="mt-4 mb-2 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-center justify-between gap-3 shadow-md">
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
-                  <span>{error} {error.includes("authorized") && <a href={googleAuthDiagnostic().authSettingsUrl} target="_blank" rel="noopener noreferrer" className="underline">Open Firebase authorized domains</a>}</span>
+                  <span>{error}</span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <a
@@ -1737,7 +1760,7 @@ export default function App() {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <h3 className="text-sm font-bold text-text truncate">
-                              {user ? (user.displayName || 'Google User') : 'Local Vault (Offline)'}
+                              {user ? (user.displayName || 'Pk-Note Account') : 'Local Vault (Offline)'}
                             </h3>
                             <span className={cn(
                               "text-[10px] px-2 py-0.5 rounded-md font-semibold shrink-0 uppercase tracking-wide",
@@ -1752,19 +1775,18 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Google Sign In or Cloud Sync CTA in Drawer */}
+                      {/* Supabase Auth or Cloud Sync CTA in Drawer */}
                       {!user ? (
                         <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
                           <p className="text-xs text-text/60 leading-relaxed">
-                            Sign in with your Google account to sync your notes across devices and back them up in the Cloud.
+                            Sign in with email to sync your notes, images and visuals across devices in your private Pk-Note cloud vault.
                           </p>
                           <button
-                            onClick={() => { setIsUserDrawerOpen(false); handleSignIn(); }}
-                            disabled={isSigningIn}
-                            className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-accent text-on-accent font-semibold text-xs hover:bg-accent/90 active:scale-[0.98] transition-all shadow-md cursor-pointer disabled:opacity-75"
+                            onClick={() => { setIsUserDrawerOpen(false); setIsAuthModalOpen(true); }}
+                            className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-accent text-on-accent font-semibold text-xs hover:bg-accent/90 active:scale-[0.98] transition-all shadow-md cursor-pointer"
                           >
-                            {isSigningIn ? <Loader2 className="w-3.5 h-3.5 animate-spin text-on-accent" /> : <LogIn className="w-3.5 h-3.5 text-on-accent" />}
-                            <span>{isSigningIn ? "Connecting to Google..." : "Sign in with Google"}</span>
+                            <LogIn className="w-3.5 h-3.5 text-on-accent" />
+                            <span>Sign in / Create account</span>
                           </button>
                         </div>
                       ) : (
@@ -2588,7 +2610,7 @@ export default function App() {
                   <NoteEditor
                     key={selectedNote.id}
                     note={selectedNote}
-                    user={activeUser as unknown as User}
+                    user={activeUser as unknown as AuthUser}
                     isEditing={isEditingNote}
                     setIsEditing={setIsEditingNote}
                     onSave={handleSaveNote}
@@ -2715,6 +2737,7 @@ export default function App() {
         )}
       </AnimatePresence>
       {/* Modals */}
+      <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} onSubmit={handleAuthSubmit} />
       <ConfirmModal
         isOpen={!!confirmModal?.isOpen}
         title={confirmModal?.title || ""}
@@ -2795,7 +2818,7 @@ export default function App() {
 
 interface NoteEditorProps {
   note: Note;
-  user: User | null;
+  user: AuthUser | null;
   isEditing: boolean;
   setIsEditing: (val: boolean) => void;
   onSave: (sections: NoteSection[], noteId: string) => void;
@@ -3464,10 +3487,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     flushPendingContent();
     try {
       const current = { ...note, sections: [sectionsRef.current[currentSectionIndexRef.current]] };
-      const backup = await createVaultBackup([current], [], async id => (await getLocalMediaBlob(id)) || (user ? fetchVaultMediaFromFirestore(user.uid, id) : null), async (visualId: string) => {
-        const rec = await getLocalVisualRecord(visualId);
-        return rec ? { blob: rec.blob, kind: rec.kind, title: rec.title, mime: rec.mime } : null;
-      });
+      const backup = await createVaultBackup([current], [], async id => (await getLocalMediaBlob(id)) || (user ? (await fetchVaultBlobFromCloud(user.uid, id))?.blob || null : null), async (visualId: string) => readVisualForBackup(user?.uid, visualId));
       downloadFile(backupMarkdown(backup), `${note.title}.md`, 'text/markdown');
     } catch (error: any) { showToast?.(`Export failed: ${error.message}`, 'error'); }
   };
@@ -3832,7 +3852,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     sectionsRef.current = newSections;
     setSections(newSections);
 
-    // Instant save to disk/Firestore (guarantees persistence across section switches & page reloads)
+    // Instant save to disk/Supabase (guarantees persistence across section switches & page reloads)
     onSaveRef.current(newSections);
 
     // Instant direct DOM layout style transition on preview element (0ms)

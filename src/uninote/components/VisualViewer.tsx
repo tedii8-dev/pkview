@@ -133,8 +133,9 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     if (pointersRef.current.size < 2) pinchRef.current = null;
   };
 
+  const hasTextSource = !record?.mime.startsWith('image/') || record.mime === 'image/svg+xml';
   const toggleSource = async () => {
-    if (!showSource && record && sourceText === null) {
+    if (!showSource && record && hasTextSource && sourceText === null) {
       const text = record.sourceText ?? await record.blob.text().catch(() => '');
       setSourceText(text);
     }
@@ -263,7 +264,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
               )}
               {record && showSource && (
                 <div className="absolute inset-0 overflow-auto p-4 sm:p-6">
-                  <pre className="text-xs sm:text-sm leading-relaxed text-emerald-100/90 font-mono whitespace-pre-wrap break-words max-w-5xl mx-auto bg-black/40 border border-white/10 rounded-2xl p-4">{sourceText ?? 'Loading source…'}</pre>
+                  <pre className="text-xs sm:text-sm leading-relaxed text-emerald-100/90 font-mono whitespace-pre-wrap break-words max-w-5xl mx-auto bg-black/40 border border-white/10 rounded-2xl p-4">{hasTextSource ? (sourceText ?? 'Loading source…') : 'Binary image — source view is available for code and SVG visuals.'}</pre>
                 </div>
               )}
             </div>

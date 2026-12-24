@@ -18,7 +18,7 @@ import {
   classifyByName, prepareVisualBlob, fencedCodeBlock, extensionOf,
   type PreparedVisual, type VisualKind,
 } from './visualMarker';
-import type { Folder, Note } from '../firebase';
+import type { Folder, Note } from '../supabase';
 
 export const PACK_MAX_ZIP_BYTES = 50 * 1024 * 1024;
 export const PACK_MAX_ENTRIES = 300;

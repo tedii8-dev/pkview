@@ -1,4 +1,4 @@
-import type { Note } from '../firebase';
+import type { Note } from '../supabase';
 import { readLocalValue, writeLocalValue } from './localPersistence';
 
 /** Local 30-day trash for deleted notes. Deletion itself is unchanged (local

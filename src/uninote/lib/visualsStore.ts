@@ -45,6 +45,22 @@ const listeners = new Set<() => void>();
 let revision = 0;
 let pendingWrites = 0;
 
+export interface CloudVisualBlob {
+  blob: Blob;
+  mime?: string;
+  kind?: VisualKind;
+  sourceKind?: VisualSourceKind;
+  title?: string;
+  filename?: string;
+}
+type CloudVisualFetcher = (id: string) => Promise<CloudVisualBlob | Blob | null>;
+let cloudVisualFetcher: CloudVisualFetcher | null = null;
+
+/** Install the Supabase hydration fallback (mirrors mediaStore.setCloudMediaFetcher). */
+export const setCloudVisualFetcher = (fetcher: CloudVisualFetcher | null) => {
+  cloudVisualFetcher = fetcher;
+};
+
 export const subscribeVisuals = (listener: () => void) => {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
@@ -226,8 +242,38 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
   const key = id.toLowerCase();
   if (resolved.has(key)) return resolved.get(key)!;
   if (!resolving.has(key)) resolving.set(key, (async () => {
-    const record = await getLocalVisualRecord(key);
+    let record = await getLocalVisualRecord(key);
+    if (!record && cloudVisualFetcher) {
+      try {
+        const cloud = await cloudVisualFetcher(key);
+        if (cloud) {
+          const isBlob = cloud instanceof Blob;
+          const source: CloudVisualBlob = isBlob
+            ? { blob: cloud }
+            : cloud;
+          const mime = source.mime || source.blob.type || 'text/html';
+          const kind = source.kind || 'diagram';
+          const sourceKind = source.sourceKind || 'html';
+          const title = source.title || 'Visual';
+          const ext = extensionFromId(key);
+          // Content-addressed IDs must match the bytes; never cache mismatched
+          // cloud content under a requested visual ID.
+          if (await computeVisualId(source.blob, ext) !== key) {
+            console.warn('Cloud visual hash mismatch for', key);
+            return null;
+          }
+          await registerLocalVisual(source.blob, {
+            kind, mime, sourceKind, title, filename: source.filename, ext,
+          });
+          record = await getLocalVisualRecord(key);
+        }
+      } catch (err) {
+        console.warn('Cloud visual fetcher failed for', key, err);
+      }
+    }
     if (!record) return null;
+    // registerLocalVisual already cached a URL while hydrating from cloud.
+    if (resolved.has(key)) return resolved.get(key)!;
     const meta: VisualMeta = {
       url: URL.createObjectURL(record.blob),
       kind: record.kind, mime: record.mime, sourceKind: record.sourceKind, title: record.title,
@@ -238,6 +284,8 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
   })().finally(() => { resolving.delete(key); }));
   return resolving.get(key)!;
 }
+
+const extensionFromId = (id: string): string | undefined => id.match(/\.([a-z0-9]+)$/i)?.[1];
 
 /** Pull every visual referenced by content into the resolution cache. */
 export async function hydrateVisuals(content: string): Promise<void> {

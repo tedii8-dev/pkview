@@ -1,5 +1,5 @@
 import { readLocalValue, writeLocalValue, listLocalKeys } from './lib/localPersistence';
-import { Folder, Note } from './firebase';
+import { Folder, Note } from './supabase';
 
 export const DEMO_FOLDERS: Folder[] = [
   {

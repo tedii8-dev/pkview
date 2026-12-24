@@ -63,7 +63,7 @@ export function createAccountSync(deps: Dependencies) {
       else if (!pending(uid).length && !deps.read(`uninote_conflicts_${uid}`)) warn(uid, null);
       return result;
     }).catch(error => {
-      warn(uid, 'Cloud sync is pending or failed. Local data and image Blobs are retained. Check connectivity and Firebase rules, then Retry cloud sync.');
+      warn(uid, 'Cloud sync is pending or failed. Local data and image Blobs are retained. Check connectivity, then use Retry cloud sync.');
       throw error;
     });
   }

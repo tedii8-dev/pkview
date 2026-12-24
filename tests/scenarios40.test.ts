@@ -17,7 +17,7 @@ import { parseContentIntoSegments } from '../src/uninote/lib/sectionContent';
 import { sanitizeNoteHtml } from '../src/uninote/lib/sanitizeNoteHtml';
 import { planPackImport } from '../src/uninote/lib/packImport';
 import { createVaultBackup, planVaultImport } from '../src/uninote/lib/vaultBackup';
-import type { Folder, Note } from '../src/uninote/firebase';
+import type { Folder, Note } from '../src/uninote/supabase';
 
 const FID = 'visual_' + 'a'.repeat(64) + '.html';
 const textFile = (name: string, text: string) => new File([text], name, { type: '' });

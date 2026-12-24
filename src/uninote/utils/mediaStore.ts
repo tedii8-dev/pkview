@@ -368,6 +368,6 @@ export const getMediaCandidates = (cleanId: string): string[] => {
   return [...candidates].filter(candidate => candidate.length > 2);
 };
 
-// Local-first media vault; cloud backup lives in Firestore (see firebase.ts).
+// Local-first media vault; cloud backup lives in Supabase Storage (see supabase.ts).
 export const ensurePermanentImageUrl = registerLocalImage;
 export const migrateLocalMediaToPermanent = sanitizeContentImages;
