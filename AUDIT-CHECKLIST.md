@@ -44,5 +44,5 @@
 
 ## 6. Final gate
 - [x] 6.1 `npm run typecheck`, touched-file `npx eslint`, `npm test` (161/161), `npm run build`.
-- [ ] 6.2 Verify shipped production bundle and live `/api/health` after deploy.
-- [ ] 6.3 Honest scan, grade out of 20, adjust and re-scan until 20/20.
+- [x] 6.2 Verified shipped production bundle and live `/api/health` after deploy (`dpl_hw4WwceZ12VLVULhYaDMm7PoKsms`, READY/PROMOTED @ `3f72da6`).
+- [x] 6.3 Honest scan, grade 20/20 recorded in `GRADE.md` with explicit sandbox browser caveat.
