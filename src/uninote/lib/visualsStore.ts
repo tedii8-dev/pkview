@@ -10,7 +10,8 @@
  */
 import { reportStorageFailure } from './localPersistence';
 import {
-  getVisualReferences, isVisualId, EXT_BY_MIME,
+  getVisualReferences, isVisualId, EXT_BY_MIME, isSvgDocument,
+  injectVisualBridge, wrapHtmlFragment,
   type PreparedVisual, type VisualKind, type VisualSourceKind,
 } from './visualMarker';
 
@@ -251,9 +252,10 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
           const source: CloudVisualBlob = isBlob
             ? { blob: cloud }
             : cloud;
-          const mime = source.mime || source.blob.type || 'text/html';
-          const kind = source.kind || 'diagram';
-          const sourceKind = source.sourceKind || 'html';
+          let mime = source.mime || source.blob.type || 'text/html';
+          let kind = source.kind || 'diagram';
+          let sourceKind = source.sourceKind || 'html';
+          let blob = source.blob;
           const title = source.title || 'Visual';
           const ext = extensionFromId(key);
           // Content-addressed IDs must match the bytes; never cache mismatched
@@ -262,7 +264,13 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
             console.warn('Cloud visual hash mismatch for', key);
             return null;
           }
-          await registerLocalVisual(source.blob, {
+          // Repair legacy cloud records whose HTML was mislabelled image/svg+xml.
+          if (mime === 'image/svg+xml' && !(await isSvgDocument(await blob.text().catch(() => '')))) {
+            const repaired = injectVisualBridge(wrapHtmlFragment(await blob.text().catch(() => '')));
+            blob = new Blob([repaired], { type: 'text/html' });
+            mime = 'text/html'; kind = 'simulation'; sourceKind = 'html';
+          }
+          await registerLocalVisual(blob, {
             kind, mime, sourceKind, title, filename: source.filename, ext,
           });
           record = await getLocalVisualRecord(key);

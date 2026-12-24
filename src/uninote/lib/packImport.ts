@@ -18,6 +18,7 @@ import {
   classifyByName, prepareVisualBlob, fencedCodeBlock, extensionOf,
   type PreparedVisual, type VisualKind,
 } from './visualMarker';
+import { bundleVisualFolder } from './visualBundle';
 import type { Folder, Note } from '../supabase';
 
 export const PACK_MAX_ZIP_BYTES = 50 * 1024 * 1024;
@@ -145,9 +146,30 @@ export async function planPackImport(
     notePaths.sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
   }
 
-  const visualSpecs: PackManifestVisual[] = manifest?.visuals?.length
+  // Detect multi-file simulation folders (visuals/<name>/index.html + siblings).
+  // They become ONE bundled visual instead of separate note embeds/code blocks.
+  const visualFolderEntry = new Map<string, string>();
+  for (const p of allPaths) {
+    if (!p.startsWith('visuals/') || !/\.html?$/i.test(p)) continue;
+    const parts = p.split('/');
+    if (parts.length < 3) continue;
+    const dir = parts.slice(0, 2).join('/');
+    const prev = visualFolderEntry.get(dir);
+    if (!prev || (/^index\.html?$/i.test(p) && !/^index\.html?$/i.test(prev))
+      || ((/^index\.html?$/i.test(p) === /^index\.html?$/i.test(prev)) && p.localeCompare(prev) < 0)) {
+      visualFolderEntry.set(dir, p);
+    }
+  }
+  const isSiblingInVisualFolder = (p: string) => {
+    const dir = p.split('/').slice(0, 2).join('/');
+    return visualFolderEntry.has(dir) && visualFolderEntry.get(dir) !== p && p.startsWith(`${dir}/`);
+  };
+
+  const visualSpecs: PackManifestVisual[] = (manifest?.visuals?.length
     ? manifest.visuals.map(v => ({ ...v, file: normalizePackPath(v.file) || v.file }))
-    : allPaths.filter(p => p.startsWith('visuals/')).sort(naturalCompare).map(file => ({ file }));
+    : allPaths.filter(p => p.startsWith('visuals/')).sort(naturalCompare).map(file => ({ file })))
+    .map(spec => ({ ...spec, file: visualFolderEntry.get(spec.file.split('/').slice(0, 2).join('/')) || spec.file }))
+    .filter((spec, i, list) => list.findIndex(other => other.file === spec.file) === i);
 
   const codeSpecs: { file: string; language?: string; title?: string }[] = (manifest?.code?.length
     ? manifest.code.map(c => ({ ...c, file: normalizePackPath(c.file) || c.file }))
@@ -201,14 +223,22 @@ export async function planPackImport(
     const entry = byPath.get(spec.file);
     if (!entry) { skipped.push({ path: spec.file, reason: 'Listed in pack.json but missing from the ZIP' }); continue; }
     consumed.add(spec.file);
-    const classified = classifyByName(spec.file, entry.blob.type);
-    if (!classified) { skipped.push({ path: spec.file, reason: 'Unsupported visual type' }); continue; }
+    const candidateDir = spec.file.split('/').slice(0, 2).join('/');
+    const folderDir = visualFolderEntry.has(candidateDir) ? candidateDir : null;
+    const classified = folderDir ? null : classifyByName(spec.file, entry.blob.type);
+    if (!folderDir && !classified) { skipped.push({ path: spec.file, reason: 'Unsupported visual type' }); continue; }
     try {
-      if (classified.sourceKind === 'image' || classified.runnable) {
-        // Raster diagrams/graphs ride the unified visual viewer in packs
-        // (single uploads still use the classic image pipeline). Registration
-        // is deferred to the caller (after the note save succeeds).
-        const prepared = await prepareVisualBlob({ file: entry.blob, filename: spec.file, title: spec.title, kindHint: (spec.kind as VisualKind) || undefined });
+      if (folderDir || classified!.sourceKind === 'image' || classified!.runnable) {
+        // Raster diagrams/graphs and bundled multi-file folders ride the
+        // unified visual viewer in packs (single uploads still use the
+        // classic image pipeline). Registration is deferred to the caller
+        // (after the note save succeeds).
+        const prepared = folderDir
+          ? await bundleVisualFolder(
+            allPaths.filter(p => p.startsWith(`${folderDir}/`)).map(p => ({ path: p.slice(folderDir.length + 1), blob: byPath.get(p)!.blob })),
+            spec.title,
+          )
+          : await prepareVisualBlob({ file: entry.blob, filename: spec.file, title: spec.title, kindHint: (spec.kind as VisualKind) || undefined });
         const id = await computeVisualId(prepared.blob, prepared.ext);
         pendingVisuals.push({ id, prepared, filename: spec.file });
         appendMarker(spec.after ? (normalizePackPath(spec.after) || spec.after) : undefined, `[pk-visual](${id}) @@center:large@@`);
@@ -220,6 +250,9 @@ export async function planPackImport(
     } catch (err: any) {
       skipped.push({ path: spec.file, reason: err?.message || 'Could not import this visual' });
     }
+  }
+  for (const p of allPaths) {
+    if (!consumed.has(p) && isSiblingInVisualFolder(p)) { consumed.add(p); imported.push(p); }
   }
 
   // ---- code section ------------------------------------------------------------

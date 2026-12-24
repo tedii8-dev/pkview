@@ -857,3 +857,21 @@ mark.search-match-active {
 @media (max-width: 640px) {
   .backdrop-blur-xl, .backdrop-blur-md { backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
 }
+
+/* Broken visual blob: replace the browser's raw alt-text with an actionable
+   notice (the gear / Open Visual path still exposes source + download). */
+.visual-embed-wrapper.visual-broken > img { display: none; }
+.visual-embed-wrapper.visual-broken::before {
+  content: 'Visual file could not be displayed — click to open the viewer for source and download';
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 160px;
+  padding: 1.5rem;
+  border-radius: 1rem;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.65);
+  font-size: 0.85rem;
+}

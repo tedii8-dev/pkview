@@ -1,0 +1,266 @@
+/**
+ * Phase A2 — multi-file simulation folders.
+ *
+ * Design decision: bundle the folder into ONE self-contained HTML document
+ * (inline local scripts/styles/media as data URLs, plus an in-memory asset map
+ * and relative fetch() shim). This keeps the existing opaque-origin sandbox
+ * (`sandbox="allow-scripts"` only), requires no server/virtual-FS/service
+ * worker, and never grants `allow-same-origin` — so a simulation still cannot
+ * read the user's notes, cookies or IndexedDB.
+ *
+ * Relative ES module `import ... from './x.js'` cannot be statically resolved
+ * inside a single inline module; those are detected and reported honestly
+ * instead of silently producing a broken simulation.
+ */
+import JSZip from 'jszip';
+import { injectVisualBridge, MAX_VISUAL_BYTES, type PreparedVisual } from './visualMarker';
+
+export const BUNDLE_MAX_FILES = 100;
+const MAX_ENTRY_BYTES = 10 * 1024 * 1024;
+const MAX_SOURCE_TEXT = 200_000;
+const MIME_BY_EXT: Record<string, string> = {
+  html: 'text/html', htm: 'text/html', js: 'text/javascript', mjs: 'text/javascript',
+  css: 'text/css', json: 'application/json', svg: 'image/svg+xml',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp',
+  gif: 'image/gif', avif: 'image/avif', bmp: 'image/bmp', ico: 'image/x-icon',
+  woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf',
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg',
+  mp4: 'video/mp4', webm: 'video/webm', txt: 'text/plain', csv: 'text/csv',
+  xml: 'text/xml', wasm: 'application/wasm',
+};
+const TEXT_EXTS = new Set(['js', 'mjs', 'css', 'json', 'svg', 'txt', 'csv', 'xml', 'html', 'htm']);
+
+export interface BundleFile {
+  path: string;
+  blob: Blob;
+}
+
+interface Asset {
+  path: string;
+  lower: string;
+  mime: string;
+  dataUrl?: string;
+  text?: string;
+  bytes?: Uint8Array;
+}
+
+/** Normalize a relative asset path; reject traversal/absolute/drive paths. */
+export function normalizeBundlePath(path: string): string | null {
+  const raw = (path || '').replace(/\\/g, '/').replace(/^\uFEFF/, '').trim();
+  if (!raw || raw.startsWith('/') || /^[a-z]:/i.test(raw)) return null;
+  const parts = raw.split('/').filter(part => part && part !== '.');
+  if (!parts.length || parts.some(part => part === '..' || part.includes('\0'))) return null;
+  return parts.join('/');
+}
+
+const cleanRef = (ref: string): string | null => {
+  const withoutQuery = (ref || '').split(/[?#]/)[0].trim();
+  if (!withoutQuery || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(withoutQuery)) return null;
+  try { return normalizeBundlePath(decodeURIComponent(withoutQuery)); } catch { return normalizeBundlePath(withoutQuery); }
+};
+
+const escapeScriptClose = (text: string) => text.replace(/<\/script/gi, '<\\/script');
+const escapeStyleClose = (text: string) => text.replace(/<\/style/gi, '<\\/style');
+const mimeFor = (path: string, blob: Blob) =>
+  blob.type || MIME_BY_EXT[(path.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
+
+const toDataUrl = async (mime: string, bytes: Uint8Array): Promise<string> => {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
+};
+
+async function readAsset(path: string, blob: Blob): Promise<Asset> {
+  const mime = mimeFor(path, blob);
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const asset: Asset = { path, lower: path.toLowerCase(), mime, bytes };
+  if (TEXT_EXTS.has(ext) || mime.startsWith('text/') || mime === 'application/json') {
+    asset.text = new TextDecoder().decode(bytes);
+  }
+  asset.dataUrl = await toDataUrl(mime, bytes);
+  return asset;
+}
+
+/** Read dragged files/folders (including nested directories) into relative paths. */
+export async function filesFromDataTransfer(dt: DataTransfer): Promise<BundleFile[]> {
+  const entries = Array.from(dt.items || [])
+    .map(item => (item as any).webkitGetAsEntry?.())
+    .filter(Boolean);
+  if (entries.length) {
+    const out: BundleFile[] = [];
+    const walk = async (entry: any, prefix: string): Promise<void> => {
+      if (entry.isFile) {
+        const file = await new Promise<File>((resolve, reject) => entry.file(resolve, reject));
+        out.push({ path: prefix + file.name, blob: file });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        let batch: any[];
+        do {
+          batch = await new Promise<any[]>((resolve, reject) => reader.readEntries(resolve, reject));
+          for (const child of batch) await walk(child, `${prefix}${entry.name}/`);
+        } while (batch.length);
+      }
+    };
+    for (const entry of entries) await walk(entry, '');
+    if (out.length) return out;
+  }
+  return Array.from(dt.files || []).map(file => ({
+    path: (file as any).webkitRelativePath || file.name,
+    blob: file,
+  }));
+}
+
+/** True when the input looks like a multi-file folder (not a single HTML file). */
+export function looksLikeVisualFolder(files: BundleFile[]): boolean {
+  const hasDirectory = files.some(f => {
+    const p = normalizeBundlePath(f.path);
+    return Boolean(p && p.includes('/'));
+  });
+  return hasDirectory && files.some(f => /\.html?$/i.test(f.path));
+}
+
+/**
+ * Bundle a folder's files into one runnable HTML PreparedVisual.
+ * Returns a clear error when there is no HTML entry or a relative ES module
+ * import cannot be inlined — never a silently broken visual.
+ */
+export async function bundleVisualFolder(
+  files: BundleFile[],
+  title?: string,
+): Promise<PreparedVisual> {
+  const clean: BundleFile[] = [];
+  for (const item of files) {
+    const path = normalizeBundlePath(item.path);
+    if (!path) throw new Error(`Unsafe path in simulation folder: ${item.path || '(empty)'}`);
+    if (/(?:^|\/)(?:__MACOSX|\.git)(?:\/|$)/i.test(path) || /(?:^|\/)\./.test(path)) continue;
+    if (item.blob.size > MAX_ENTRY_BYTES) throw new Error(`File too large to bundle: ${path}`);
+    clean.push({ path, blob: item.blob });
+    if (clean.length > BUNDLE_MAX_FILES) throw new Error(`Simulation folder has more than ${BUNDLE_MAX_FILES} files.`);
+  }
+  if (!clean.length) throw new Error('That simulation folder is empty.');
+  const total = clean.reduce((sum, item) => sum + item.blob.size, 0);
+  if (total > MAX_VISUAL_BYTES) throw new Error('Simulation folder exceeds the 25 MB limit.');
+
+  const htmlEntry = clean
+    .filter(item => /\.html?$/i.test(item.path))
+    .sort((a, b) => (a.path.split('/').length - b.path.split('/').length)
+      || (/^index\.html?$/i.test(a.path) ? -1 : /^index\.html?$/i.test(b.path) ? 1 : 0)
+      || a.path.localeCompare(b.path))[0];
+  if (!htmlEntry) throw new Error('A simulation folder needs an index.html (or another .html entry file).');
+  const assets = new Map<string, Asset>();
+  for (const item of clean) {
+    if (item === htmlEntry) continue;
+    const asset = await readAsset(item.path, item.blob);
+    assets.set(asset.lower, asset);
+    // Also address assets relative to the entry's directory (e.g. js/app.js -> app.js).
+    const short = item.path.includes('/') ? item.path.split('/').slice(1).join('/').toLowerCase() : null;
+    if (short && !assets.has(short)) assets.set(short, asset);
+  }
+
+  const findAsset = (ref: string): Asset | null => {
+    const key = cleanRef(ref);
+    if (!key) return null;
+    return assets.get(key.toLowerCase()) || assets.get(key.replace(/^.*\//, '').toLowerCase()) || null;
+  };
+
+  let html = new TextDecoder().decode(new Uint8Array(await htmlEntry.blob.arrayBuffer()));
+
+  // Inline <script src="local.js"> while preserving type="module"/defer/etc.
+  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs: string, inner: string) => {
+    const srcMatch = attrs.match(/\bsrc\s*=\s*(["'])([^"']+)\1/i);
+    if (!srcMatch) return full;
+    const asset = findAsset(srcMatch[2]);
+    if (!asset || asset.text === undefined) return full;
+    if (/\btype\s*=\s*["']module["']/i.test(attrs) && /(?:^|[\s;])(?:import|export)\s+(?:[\w*{}\s,]+from\s*)?["']\.\//m.test(asset.text)) {
+      throw new Error(`Relative ES module imports in ${asset.path} cannot be bundled; use classic scripts or a single-file module.`);
+    }
+    const stripped = attrs.replace(/\bsrc\s*=\s*(["'])[^"']+\1/i, '').replace(/\s+/g, ' ');
+    return `<script${stripped}>${escapeScriptClose(inner + '\n' + asset.text)}</script>`;
+  });
+
+  // Inline <link rel="stylesheet" href="a.css">.
+  html = html.replace(/<link\b([^>]*)\brel\s*=\s*(["'])stylesheet\2([^>]*)>/gi, (full, before: string, _q: string, after: string) => {
+    const hrefMatch = `${before}${after}`.match(/\bhref\s*=\s*(["'])([^"']+)\1/i);
+    if (!hrefMatch) return full;
+    const asset = findAsset(hrefMatch[2]);
+    if (!asset || asset.text === undefined) return full;
+    return `<style>${escapeStyleClose(asset.text)}</style>`;
+  });
+
+  // Rewrite media src / href attributes to data URLs.
+  html = html.replace(/<(img|audio|video|source|image)\b([^>]*)>/gi, (full, tag: string, attrs: string) => {
+    const srcMatch = attrs.match(/\b(?:src|href|xlink:href)\s*=\s*(["'])([^"']+)\1/i);
+    if (!srcMatch) return full;
+    const asset = findAsset(srcMatch[2]);
+    if (!asset?.dataUrl) return full;
+    const next = attrs.replace(/\b(?:src|href|xlink:href)\s*=\s*(["'])[^"']+\1/i, `src="${asset.dataUrl}"`);
+    return `<${tag}${next}>`;
+  });
+
+  // Rewrite CSS url(...) references inside <style> blocks.
+  html = html.replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (full, css: string) => {
+    const next = css.replace(/url\(\s*(["']?)([^)"']+)\1\s*\)/gi, (urlFull, _q: string, ref: string) => {
+      const asset = findAsset(ref);
+      return asset?.dataUrl ? `url("${asset.dataUrl}")` : urlFull;
+    });
+    return full.replace(css, next);
+  });
+
+  // Detect unresolved relative ES module imports in inline module scripts.
+  if (/<script\b[^>]*\btype\s*=\s*["']module["'][^>]*>[\s\S]*?\bimport\s+[\w*{}\s,]*from\s*["']\.\//i.test(html)) {
+    throw new Error('Relative ES module imports cannot be bundled; combine the module into one file or use classic scripts.');
+  }
+
+  // In-memory asset map + fetch() shim so JS doing fetch('./data.json') works.
+  const assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }> = {};
+  for (const [key, asset] of assets) {
+    assetMap[key] = { mime: asset.mime, ...(asset.text !== undefined ? { text: asset.text } : {}), dataUrl: asset.dataUrl };
+  }
+  const prelude = `<script>(function(){try{
+var A=${JSON.stringify(assetMap).replace(/<\/script/gi, '<\\/script')};
+window.__PK_VISUAL_ASSETS__=A;
+var origFetch=window.fetch&&window.fetch.bind(window);
+function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').toLowerCase();var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
+window.fetch=function(input,init){try{var url=typeof input==='string'?input:(input&&input.url)||'';if(!/^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url)){var r=assetResponse(url);if(r)return Promise.resolve(r);}}catch(e){}return origFetch?origFetch(input,init):Promise.reject(new Error('fetch unavailable'));};
+}catch(e){}})();<\\/script>`;
+  const headClose = html.toLowerCase().indexOf('</head>');
+  html = headClose >= 0
+    ? html.slice(0, headClose) + prelude + html.slice(headClose)
+    : prelude + html;
+
+  html = injectVisualBridge(html);
+
+  const folderName = htmlEntry.path.includes('/') ? htmlEntry.path.split('/')[0] : '';
+  const displayTitle = (title || '').trim() || folderName.replace(/[-_]+/g, ' ') || 'Bundled simulation';
+  const sourceHeader = `<!-- Pk-Note bundled simulation (${clean.length} files) -->\n`
+    + clean.map(item => `<!-- file: ${item.path} (${item.blob.size} bytes) -->`).join('\n') + '\n\n';
+  const sourceText = `${sourceHeader}${html}`.slice(0, MAX_SOURCE_TEXT);
+
+  return {
+    blob: new Blob([html], { type: 'text/html' }),
+    kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html',
+    language: 'html', sourceText, title: displayTitle,
+  };
+}
+
+/** Extract a ZIP archive of a simulation folder and bundle it. */
+export async function bundleVisualZip(
+  bytes: Uint8Array | Blob,
+  title?: string,
+): Promise<PreparedVisual> {
+  const zip = await JSZip.loadAsync(bytes as any);
+  const files: BundleFile[] = [];
+  const entries = Object.values(zip.files).filter(entry => !entry.dir);
+  if (entries.length > BUNDLE_MAX_FILES + 20) throw new Error(`Archive has too many files (${entries.length}).`);
+  let total = 0;
+  for (const entry of entries) {
+    const textOrBytes = await entry.async('uint8array');
+    total += textOrBytes.byteLength;
+    if (total > MAX_VISUAL_BYTES) throw new Error('Simulation archive exceeds the 25 MB limit.');
+    files.push({ path: entry.name, blob: new Blob([textOrBytes as BlobPart]) });
+  }
+  return bundleVisualFolder(files, title);
+}

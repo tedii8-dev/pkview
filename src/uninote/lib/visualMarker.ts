@@ -152,14 +152,84 @@ export function classifyByName(filename: string, mime = ''): ClassifiedVisual | 
   return null;
 }
 
+/**
+ * Strip one outer Markdown fenced code block (```lang ... ```), so code copied
+ * from chat/IDE/docs is detected and run as code rather than stored verbatim
+ * with its backtick wrapper. Ambiguous/unbalanced fences are left untouched.
+ */
+export function stripMarkdownFence(text: string): { text: string; language?: string; unwrapped: boolean } {
+  const src = (text || '').replace(/^\uFEFF/, '');
+  const match = src.trim().match(/^(`{3,})([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/);
+  if (!match) return { text: src, unwrapped: false };
+  return { text: match[3].trim(), language: match[2].toLowerCase() || undefined, unwrapped: true };
+}
+
+const HTML_DOC_RE = /^(?:<\?xml[^>]*>\s*)?(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>])/i;
+const SVG_ROOT_RE = /^(?:<\?xml[^>]*>\s*)?(?:<!doctype\s+svg[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i;
+const FIRST_TAG_RE = /^<\s*([a-zA-Z][a-zA-Z0-9-]*)/;
+
+const HTML_TAGS = new Set([
+  'a', 'article', 'aside', 'audio', 'b', 'blockquote', 'body', 'br', 'button',
+  'canvas', 'code', 'div', 'em', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'head', 'header', 'hr', 'i', 'iframe', 'img', 'input', 'label', 'link', 'main',
+  'nav', 'ol', 'p', 'pre', 'script', 'section', 'select', 'span', 'strong', 'style',
+  'table', 'tbody', 'td', 'textarea', 'th', 'thead', 'tr', 'ul', 'video',
+]);
+
+/** True only for an actual SVG document root (not an HTML doc containing <svg>). */
+export function isSvgDocument(text: string): boolean {
+  return SVG_ROOT_RE.test((text || '').replace(/^\uFEFF/, '').trimStart());
+}
+
+function isHtmlFragment(text: string): boolean {
+  const match = text.match(FIRST_TAG_RE);
+  return Boolean(match && HTML_TAGS.has(match[1].toLowerCase()) && text.includes('>'));
+}
+
+const FENCE_LANGUAGE: Record<string, ClassifiedVisual> = {
+  html: { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true },
+  htm: { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true },
+  svg: { kind: 'diagram', sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', runnable: true },
+  js: { kind: 'simulation', sourceKind: 'js', mime: 'text/html', ext: 'html', runnable: true, language: 'javascript' },
+  javascript: { kind: 'simulation', sourceKind: 'js', mime: 'text/html', ext: 'html', runnable: true, language: 'javascript' },
+  mjs: { kind: 'simulation', sourceKind: 'js', mime: 'text/html', ext: 'html', runnable: true, language: 'javascript' },
+  css: { kind: 'simulation', sourceKind: 'css', mime: 'text/html', ext: 'html', runnable: true, language: 'css' },
+  json: { kind: 'diagram', sourceKind: 'json', mime: 'text/html', ext: 'html', runnable: true, language: 'json' },
+};
+
+function fromFenceHint(language: string): ClassifiedVisual | null {
+  const preset = FENCE_LANGUAGE[language];
+  if (preset) return { ...preset };
+  if (!language || language === 'text' || language === 'plaintext' || language === 'txt') return null;
+  return {
+    kind: 'diagram', sourceKind: 'code', mime: 'text/plain', ext: 'txt',
+    runnable: false, language: LANGUAGE_BY_EXT[language] || language,
+  };
+}
+
 /** Detect what pasted code/text actually is (used by the paste-code tab). */
 export function detectVisualFromText(text: string): ClassifiedVisual {
-  const trimmed = (text || '').trim();
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith('<svg') || lower.includes('<svg')) {
+  const { text: cleaned, language } = stripMarkdownFence(text);
+  const hinted = language ? fromFenceHint(language) : null;
+  // An explicit language fence wins over content sniffing (e.g. ```html around
+  // a document with inline <svg>, or ```python around source with "const").
+  if (hinted) {
+    // Never store an HTML document as image/svg+xml just because the fence said svg.
+    if (hinted.sourceKind === 'svg' && !isSvgDocument(cleaned)) {
+      return { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
+    }
+    return hinted;
+  }
+  const trimmed = cleaned.trim();
+  // HTML document BEFORE SVG: HTML simulations routinely contain inline <svg>,
+  // and treating such a document as image/svg+xml breaks the <img> preview.
+  if (HTML_DOC_RE.test(trimmed)) {
+    return { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
+  }
+  if (isSvgDocument(trimmed)) {
     return { kind: 'diagram', sourceKind: 'svg', mime: 'image/svg+xml', ext: 'svg', runnable: true };
   }
-  if (/^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed) || (trimmed.startsWith('<') && /<(script|style|canvas|div|body|head|section|main|button)\b/i.test(trimmed))) {
+  if (isHtmlFragment(trimmed)) {
     return { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
   }
   if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && looksLikeJson(trimmed)) {
@@ -192,9 +262,12 @@ function looksLikeCss(text: string): boolean {
 
 function looksLikeJs(text: string): boolean {
   if (!text.trim()) return false;
-  return /\b(function|const|let|var|class|return|import|export)\b/.test(text)
+  return /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*[=;]/.test(text)
+    || /\bfunction\s+[A-Za-z_$][\w$]*\s*\(/.test(text)
+    || /\bclass\s+[A-Za-z_$][\w$]*\s*\{/.test(text)
     || /=>/.test(text)
-    || /\b(document|window|console|requestAnimationFrame|addEventListener)\b/.test(text)
+    || /\b(?:import|export)\s+/.test(text)
+    || /\b(document|window|console|localStorage|sessionStorage|requestAnimationFrame|addEventListener|setInterval|setTimeout)\s*\./.test(text)
     || /;\s*\n/.test(text);
 }
 
@@ -223,7 +296,7 @@ export function injectVisualBridge(html: string): string {
 
 /** Wrap an HTML fragment (no <html> shell) in a minimal runnable document. */
 export function wrapHtmlFragment(source: string): string {
-  if (/<html[\s>]/i.test(source)) return source;
+  if (HTML_DOC_RE.test(source.replace(/^\uFEFF/, '').trimStart())) return source;
   return `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Visual</title><style>html,body{margin:0;background:#0c0c0e;color:#e8eaed;font-family:system-ui,sans-serif}</style></head><body>\n${source}\n</body></html>`;
 }
 
@@ -340,15 +413,18 @@ export async function prepareVisualBlob(input: {
 }): Promise<PreparedVisual> {
   const filename = input.filename || (input.file instanceof File ? input.file.name : '');
   const declaredMime = input.file?.type || '';
+  if (input.file && input.file.size > MAX_VISUAL_BYTES) throw new Error('Visual exceeds the 25 MB limit.');
   let text = input.text;
   if (text === undefined && input.file) text = await input.file.text().catch(() => undefined);
+  const unwrapped = text !== undefined ? stripMarkdownFence(text) : null;
+  if (unwrapped?.unwrapped) text = unwrapped.text;
 
   const byName = filename ? classifyByName(filename, declaredMime) : null;
   // A known programming-language extension is authoritative: never sniff a
   // .cpp/.py/.java file's contents into a runnable harness. Extensionless
   // and .txt inputs still get content detection.
   const extIsCode = Boolean(byName && byName.sourceKind === 'code' && byName.language && byName.language !== 'text');
-  const classified = extIsCode
+  let classified = extIsCode
     ? byName
     : (byName && byName.sourceKind !== 'code'
       ? byName
@@ -368,6 +444,21 @@ export async function prepareVisualBlob(input: {
   }
   const source = text ?? '';
   if (source.length > MAX_VISUAL_BYTES) throw new Error('Visual exceeds the 25 MB limit.');
+
+  // An SVG blob rendered via <img> MUST have an <svg> root; an HTML document
+  // mislabelled as SVG would display as a broken image with its alt text.
+  if (classified.sourceKind === 'svg' && !isSvgDocument(source)) {
+    // An explicitly named .svg upload containing HTML is a broken file:
+    // reject loudly rather than silently converting or showing alt text.
+    if (byName?.sourceKind === 'svg') {
+      throw new Error('That SVG file does not contain a valid <svg> root element.');
+    }
+    if (HTML_DOC_RE.test(source.trim()) || isHtmlFragment(source.trim())) {
+      classified = { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
+    } else {
+      throw new Error('That SVG does not contain a valid <svg> root element.');
+    }
+  }
 
   if (classified.sourceKind === 'html') {
     const doc = injectVisualBridge(wrapHtmlFragment(source));

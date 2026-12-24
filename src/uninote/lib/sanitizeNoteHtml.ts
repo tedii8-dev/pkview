@@ -30,7 +30,19 @@ const isSafeUrl = (value: string, image = false): boolean => {
   return !value.startsWith('//') && !value.includes('\\');
 };
 
+const ALLOWED_DATA_ATTRS = new Set([
+  'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size',
+  'data-visual-id', 'data-visual-kind',
+]);
+
 DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+  // Explicit data-* allowlist: ALLOW_DATA_ATTR:false with a custom
+  // ALLOWED_URI_REGEXP drops validated data-video-id, so enforce the narrow
+  // allowlist here instead and keep every media attribute intact.
+  if (data.attrName.startsWith('data-') && !ALLOWED_DATA_ATTRS.has(data.attrName)) {
+    data.keepAttr = false;
+    return;
+  }
   // Preserve the editor's highlight colors, never arbitrary note CSS.
   if (data.attrName === 'style') {
     const highlight = node.nodeName === 'MARK' && data.attrValue.match(
@@ -89,7 +101,7 @@ export function sanitizeNoteHtml(html: string): string {
     ALLOWED_TAGS: tags,
     ALLOWED_URI_REGEXP: /^(?:(?:https?|blob):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i,
     ALLOWED_ATTR: attributes,
-    ALLOW_DATA_ATTR: false,
+    ALLOW_DATA_ATTR: true,
     ALLOW_ARIA_ATTR: false,
     FORBID_TAGS: ['script', 'style', 'base', 'form', 'input', 'object', 'embed', 'link', 'meta'],
     FORBID_ATTR: ['srcdoc', 'action', 'formaction', 'id', 'name'],

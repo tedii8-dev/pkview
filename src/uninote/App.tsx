@@ -48,6 +48,8 @@ import { cn } from './lib/utils';
 import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
+import { bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder } from './lib/visualBundle';
+import { isSvgDocument, injectVisualBridge, wrapHtmlFragment } from './lib/visualMarker';
 import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
 import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf } from './lib/visualMarker';
 import { planPackImport, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
@@ -1401,10 +1403,22 @@ export default function App() {
       const mediaMap = new Map<string, string>();
       for (const [id, value] of Object.entries(plan.media)) mediaMap.set(id, await registerLocalImage(value, id));
       for (const [visualId, entry] of Object.entries(plan.visuals)) {
-        const { blob } = dataUrlToBlobGeneral(entry.dataUrl);
-        await registerLocalVisual(blob, {
-          kind: (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph',
-          mime: entry.mime, sourceKind: (entry.sourceKind || 'html') as 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code',
+        const { blob, mime } = dataUrlToBlobGeneral(entry.dataUrl);
+        let safeBlob = blob;
+        let safeMime = mime;
+        let safeKind = (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph';
+        let safeSource = (entry.sourceKind || 'html') as 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code';
+        // Legacy backups could store an HTML simulation with image/svg+xml;
+        // repair it on import so the preview never shows a broken image alt.
+        if (safeMime === 'image/svg+xml') {
+          const head = (await blob.text().catch(() => '')).trimStart();
+          if (!isSvgDocument(head)) {
+            safeMime = 'text/html'; safeKind = 'simulation'; safeSource = 'html';
+            safeBlob = new Blob([injectVisualBridge(wrapHtmlFragment(head))], { type: 'text/html' });
+          }
+        }
+        await registerLocalVisual(safeBlob, {
+          kind: safeKind, mime: safeMime, sourceKind: safeSource,
           title: entry.title || 'Visual', filename: entry.filename, sourceText: entry.sourceText,
         }).catch(() => undefined);
       }
@@ -3043,6 +3057,21 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
   useEffect(() => { void hydrateMedia(content).catch(() => undefined); }, [content]);
   useEffect(() => { void hydrateVisuals(content).catch(() => undefined); }, [content]);
 
+  // A broken diagram/image blob must never degrade to silent alt-text that
+  // looks like placeholder content — mark the wrapper so CSS shows an honest
+  // actionable message and the gear/Open Visual path stays available.
+  useEffect(() => {
+    const container = renderRef.current;
+    if (!container) return;
+    const onMediaError = (e: Event) => {
+      const img = e.target as HTMLImageElement | null;
+      const wrapper = img?.closest?.('.visual-embed-wrapper');
+      if (wrapper) wrapper.classList.add('visual-broken');
+    };
+    container.addEventListener('error', onMediaError, true);
+    return () => container.removeEventListener('error', onMediaError, true);
+  }, []);
+
   useEffect(() => {
     if (isEditing) return;
     const container = renderRef.current;
@@ -4032,6 +4061,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     const file = pastedFiles.find(f => f.type.startsWith('image/') && f.type !== 'image/svg+xml');
     const visualFile = pastedFiles.find(f => {
       if (f === file) return false;
+      if (/\.zip$/i.test(f.name || '')) return true;
       const classified = classifyByName(f.name || '', f.type || '');
       return Boolean(classified && (classified.runnable || classified.sourceKind === 'code'));
     });
@@ -4049,7 +4079,12 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       } else if (visualFile) {
         await insertVisualFileAtAnchor(anchor, visualFile);
       } else {
-        const text = html ? new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' }).turndown(html) : plain;
+        // Syntax-highlighted code copied from an IDE/web page carries both a
+        // <pre> HTML flavor and a clean plain-text flavor; keep the code exact.
+        const richCode = Boolean(plain && html && /<pre\b/i.test(html) && plain.includes('\n'));
+        const text = richCode
+          ? fencedCodeBlock(plain)
+          : html ? new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' }).turndown(html) : plain;
         insertForSection(anchor, text.includes('data:image/') ? await sanitizeContentImages(text) : text);
       }
     } catch (error: any) { showToast?.('Paste could not be saved: ' + error.message, 'error'); }
@@ -4348,6 +4383,11 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     anchor: { sectionId: string; base: string; start: number; end: number },
     file: File,
   ): Promise<boolean> => {
+    if (/\.zip$/i.test(file.name || '')) {
+      const prepared = await bundleVisualZip(file);
+      const id = await registerPreparedVisual(prepared, file.name);
+      return insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
+    }
     const classified = classifyByName(file.name || '', file.type || '');
     if (!classified) { showToast?.('That file type is not supported as a visual.', 'error'); return false; }
     if (!classified.runnable && classified.sourceKind === 'code') {
@@ -5545,11 +5585,23 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 onPaste={handlePasteIntercept}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={async event => {
-                  const file = event.dataTransfer.files?.[0];
-                  if (!file) return;
+                  const dropped = await filesFromDataTransfer(event.dataTransfer);
+                  if (!dropped.length) return;
+                  if (looksLikeVisualFolder(dropped)) {
+                    event.preventDefault(); event.stopPropagation();
+                    const anchor = captureInsertion();
+                    flushPendingContent();
+                    try {
+                      const prepared = await bundleVisualFolder(dropped);
+                      const id = await registerPreparedVisual(prepared, `${prepared.title}/index.html`);
+                      insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
+                    } catch (error: any) { showToast?.('Folder could not be bundled: ' + error.message, 'error'); }
+                    return;
+                  }
+                  const file = dropped[0].blob as File;
                   const classified = classifyByName(file.name || '', file.type || '');
                   const isClassicImage = file.type.startsWith('image/') && file.type !== 'image/svg+xml';
-                  if (!isClassicImage && !classified) return;
+                  if (!isClassicImage && !classified && !/\.zip$/i.test(file.name || '')) return;
                   event.preventDefault(); event.stopPropagation();
                   const anchor = captureInsertion();
                   flushPendingContent();

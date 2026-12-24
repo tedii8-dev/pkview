@@ -5,7 +5,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { getLocalVisualRecord, type VisualRecord } from '../lib/visualsStore';
+import { getLocalVisualRecord, hydrateVisuals, type VisualRecord } from '../lib/visualsStore';
 
 /**
  * Full-screen viewer for VS visuals: zoom (buttons / wheel / pinch),
@@ -43,7 +43,9 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
 
   useEffect(() => {
     let cancelled = false;
-    getLocalVisualRecord(visualId).then(rec => {
+    // Hydrate from the cloud vault too: a visual opened on a second device
+    // must resolve through the same fallback the preview uses, not fail cold.
+    void hydrateVisuals(visualId).catch(() => undefined).then(() => getLocalVisualRecord(visualId)).then(rec => {
       if (cancelled) return;
       if (!rec || rec.blob.size === 0) { setFailed(true); return; }
       // Create the object URL in state (never during render): a URL minted in
@@ -244,6 +246,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                         src={blobUrl}
                         alt={record.title}
                         draggable={false}
+                        onError={() => setFrameState('error')}
                         className="max-w-full max-h-full object-contain rounded-2xl border border-white/15 shadow-2xl pointer-events-none"
                         style={{ maxHeight: 'calc(100dvh - 160px)' }}
                       />
@@ -254,9 +257,9 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                       <p className="text-text/50 text-sm bg-black/60 border border-white/10 rounded-full px-4 py-2">Loading simulation…</p>
                     </div>
                   )}
-                  {isSimulation && frameState === 'error' && (
+                  {frameState === 'error' && (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center p-6 pointer-events-none">
-                      <p className="text-text font-semibold">This simulation could not be displayed.</p>
+                      <p className="text-text font-semibold">This visual could not be displayed.</p>
                       <p className="text-text/50 text-sm max-w-sm">The stored file may be damaged. Use the Source button above to inspect it, or re-insert the visual.</p>
                     </div>
                   )}

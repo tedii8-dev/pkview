@@ -824,8 +824,12 @@ import { blobToDataUrl } from '../utils/mediaStore';
 import { registerPreparedVisual } from '../lib/visualsStore';
 import {
   prepareVisualBlob, classifyByName, detectVisualFromText, extensionOf,
-  type VisualKind,
+  stripMarkdownFence, type VisualKind,
 } from '../lib/visualMarker';
+import {
+  bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder,
+  type BundleFile,
+} from '../lib/visualBundle';
 
 export type VisualInsertResult =
   | { type: 'visual'; id: string; kind: VisualKind; title: string; align: MediaAlign; size: MediaSize }
@@ -838,11 +842,18 @@ interface VisualModalProps {
   onInsert: (result: VisualInsertResult) => Promise<boolean> | boolean | void;
 }
 
-const VISUAL_ACCEPT = '.html,.htm,.svg,.js,.mjs,.cjs,.css,.json,.png,.jpg,.jpeg,.webp,.gif,.avif,.bmp,.txt,.md,.xml,.csv,.py,.java,.c,.cpp,.cc,.cxx,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sh,.ts,.tsx,.jsx,.mts,.cts,.sql,.lua,.r,.jl,.m,.mm,.pl,.hs,.dart,.scala,.groovy,.ps1,.wasm';
+const VISUAL_ACCEPT = '.html,.htm,.svg,.js,.mjs,.cjs,.css,.json,.png,.jpg,.jpeg,.webp,.gif,.avif,.bmp,.txt,.md,.xml,.csv,.py,.java,.c,.cpp,.cc,.cxx,.h,.hpp,.cs,.go,.rs,.rb,.php,.swift,.kt,.sh,.ts,.tsx,.jsx,.mts,.cts,.sql,.lua,.r,.jl,.m,.mm,.pl,.hs,.dart,.scala,.groovy,.ps1,.wasm,.zip';
 
-export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => {
+export const VisualModal = (props: VisualModalProps) => (
+  <AnimatePresence>
+    {props.isOpen && <VisualModalInner key="visual-modal" {...props} />}
+  </AnimatePresence>
+);
+
+const VisualModalInner = ({ onClose, onInsert }: VisualModalProps) => {
   const [tab, setTab] = useState<'upload' | 'paste'>('upload');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedFolder, setSelectedFolder] = useState<BundleFile[] | null>(null);
   const [title, setTitle] = useState('');
   const [codeText, setCodeText] = useState('');
   const [align, setAlign] = useState<MediaAlign>('center');
@@ -850,13 +861,7 @@ export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (isOpen) {
-      setTab('upload'); setSelectedFile(null); setTitle(''); setCodeText('');
-      setAlign('center'); setSize('large'); setBusy(false); setError(null);
-    }
-  }, [isOpen]);
+  const folderInputRef = useRef<HTMLInputElement>(null);
 
   const fileClassified = selectedFile ? classifyByName(selectedFile.name, selectedFile.type) : null;
   const pasteClassified = React.useMemo(
@@ -875,13 +880,27 @@ export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => 
     setError(null);
     if (file.size > 25 * 1024 * 1024) { setError('That file exceeds the 25 MB limit.'); return; }
     setSelectedFile(file);
+    setSelectedFolder(null);
     if (!title.trim()) setTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' '));
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleFolderFiles = (files: BundleFile[]) => {
+    setError(null);
+    if (!files.length) return;
+    setSelectedFolder(files);
+    setSelectedFile(null);
+    if (!title.trim()) {
+      const first = files.find(f => /\.html?$/i.test(f.path)) || files[0];
+      const root = first.path.includes('/') ? first.path.split('/')[0] : first.path.replace(/\.[^/.]+$/, '');
+      setTitle(root.replace(/[-_]+/g, ' '));
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
-    const file = e.dataTransfer.files?.[0];
-    if (file) handleFile(file);
+    const files = await filesFromDataTransfer(e.dataTransfer);
+    if (looksLikeVisualFolder(files)) handleFolderFiles(files);
+    else if (files[0]) handleFile(files[0].blob as File);
   };
 
   const finish = async (result: VisualInsertResult) => {
@@ -896,21 +915,42 @@ export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => 
     setBusy(true);
     try {
       if (tab === 'paste') {
-        const text = codeText;
+        const raw = codeText;
+        const { text } = stripMarkdownFence(raw);
         if (!text.trim()) return;
-        const classified = detectVisualFromText(text);
+        const classified = detectVisualFromText(raw);
         if (!classified.runnable) {
-          await finish({ type: 'code', code: text, language: classified.language || 'text', title: title.trim() });
+          const language = classified.language && classified.language !== 'text'
+            ? classified.language
+            : (stripMarkdownFence(raw).language || 'text');
+          await finish({ type: 'code', code: text, language, title: title.trim() });
           return;
         }
-        const prepared = await prepareVisualBlob({ text, title: title.trim() || 'Pasted visual' });
+        const defaultTitle = classified.sourceKind === 'svg' ? 'SVG diagram'
+          : classified.sourceKind === 'css' ? 'CSS visual'
+            : classified.sourceKind === 'json' ? 'JSON data'
+              : classified.sourceKind === 'js' ? 'JavaScript simulation'
+                : 'Interactive simulation';
+        const prepared = await prepareVisualBlob({ text, title: title.trim() || defaultTitle });
         const id = await registerPreparedVisual(prepared, 'pasted-visual');
         await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
         return;
       }
+      if (selectedFolder) {
+        const prepared = await bundleVisualFolder(selectedFolder, title.trim() || undefined);
+        const id = await registerPreparedVisual(prepared, `${title.trim() || 'simulation'}/index.html`);
+        await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
+        return;
+      }
       if (!selectedFile) return;
+      if (/\.zip$/i.test(selectedFile.name)) {
+        const prepared = await bundleVisualZip(selectedFile, title.trim() || undefined);
+        const id = await registerPreparedVisual(prepared, selectedFile.name);
+        await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
+        return;
+      }
       const classified = classifyByName(selectedFile.name, selectedFile.type);
-      if (!classified) { setError('That file type is not supported. Use HTML, SVG, JS, CSS, JSON or an image.'); return; }
+      if (!classified) { setError('That file type is not supported. Use HTML, SVG, JS, CSS, JSON, a simulation ZIP, or an image.'); return; }
       if (classified.sourceKind === 'image') {
         if (selectedFile.size > 12 * 1024 * 1024) { setError('That image is large — insert it with the Image button instead so it is compressed properly.'); return; }
         const compressed = await compressImageFile(selectedFile);
@@ -934,11 +974,9 @@ export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => 
   };
 
   const activeClassified = tab === 'upload' ? fileClassified : pasteClassified;
-  const submitDisabled = busy || (tab === 'upload' ? !selectedFile : !codeText.trim());
+  const submitDisabled = busy || (tab === 'upload' ? !(selectedFile || selectedFolder) : !codeText.trim());
 
   return (
-    <AnimatePresence>
-      {isOpen && (
         <div
           className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
           style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)' }}
@@ -985,25 +1023,49 @@ export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => 
                     onChange={(e) => { if (e.target.files?.[0]) handleFile(e.target.files[0]); e.target.value = ''; }}
                     className="hidden"
                   />
-                  {!selectedFile ? (
+                  <input
+                    ref={folderInputRef}
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: '' } as any)}
+                    onChange={(e) => {
+                      const list = Array.from(e.target.files || []).map(file => ({
+                        path: (file as any).webkitRelativePath || file.name, blob: file,
+                      }));
+                      if (list.length) handleFolderFiles(list);
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+                  {!selectedFile && !selectedFolder ? (
                     <div
                       onClick={() => fileInputRef.current?.click()}
                       onDragOver={(e) => e.preventDefault()}
-                      onDrop={handleDrop}
+                      onDrop={(e) => void handleDrop(e)}
                       className="border-2 border-dashed border-white/10 hover:border-violet-400/50 rounded-2xl p-6 text-center cursor-pointer transition-all hover:bg-white/5 flex flex-col items-center justify-center gap-2"
                     >
                       <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-text/40"><Upload className="w-5 h-5" /></div>
                       <p className="text-sm font-medium text-text">Click, drag &amp; drop, or paste a file here</p>
                       <p className="text-xs text-text/40">HTML · SVG · JS · CSS · JSON · images · any code file (≤25 MB)</p>
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); folderInputRef.current?.click(); }}
+                        className="mt-1 px-3 py-1.5 rounded-xl bg-violet-500/15 border border-violet-500/25 text-violet-200 hover:bg-violet-500/25 text-xs font-semibold transition-colors"
+                      >
+                        Upload simulation folder / ZIP
+                      </button>
+                      <p className="text-[11px] text-text/40">Multi-file folders are bundled into one interactive visual</p>
                     </div>
                   ) : (
                     <div className="relative rounded-2xl border border-white/10 bg-black/40 p-3 flex items-center gap-3">
                       <div className="w-10 h-10 rounded-xl bg-violet-500/10 border border-violet-500/20 flex items-center justify-center text-violet-300 shrink-0"><Braces className="w-4.5 h-4.5" /></div>
                       <div className="flex-1 min-w-0 text-left">
-                        <p className="text-xs font-medium text-text truncate">{selectedFile.name}</p>
-                        <p className="text-[11px] text-text/40">{(selectedFile.size / 1024).toFixed(1)} KB{fileClassified ? ` · ${describe(fileClassified.sourceKind, fileClassified.runnable, fileClassified.language)}` : ''}</p>
+                        <p className="text-xs font-medium text-text truncate">{selectedFolder ? `${selectedFolder.length} files bundled into one visual` : selectedFile!.name}</p>
+                        <p className="text-[11px] text-text/40">{selectedFolder
+                          ? `${selectedFolder.find(f => /\.html?$/i.test(f.path))?.path || 'no index.html'} · interactive sandbox`
+                          : `${(selectedFile!.size / 1024).toFixed(1)} KB${fileClassified ? ` · ${describe(fileClassified.sourceKind, fileClassified.runnable, fileClassified.language)}` : (/\.zip$/i.test(selectedFile!.name) ? ' · simulation ZIP bundle' : '')}`}</p>
                       </div>
-                      <button type="button" onClick={() => setSelectedFile(null)} className="p-1.5 rounded-lg hover:bg-white/10 text-text/40 hover:text-red-400 transition-colors mr-1" aria-label="Remove selected file"><X className="w-4 h-4" /></button>
+                      <button type="button" onClick={() => { setSelectedFile(null); setSelectedFolder(null); }} className="p-1.5 rounded-lg hover:bg-white/10 text-text/40 hover:text-red-400 transition-colors mr-1" aria-label="Remove selected file"><X className="w-4 h-4" /></button>
                     </div>
                   )}
                 </div>
@@ -1085,7 +1147,5 @@ export const VisualModal = ({ isOpen, onClose, onInsert }: VisualModalProps) => 
             </form>
           </motion.div>
         </div>
-      )}
-    </AnimatePresence>
   );
 };
