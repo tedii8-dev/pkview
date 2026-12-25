@@ -25,7 +25,7 @@ import {
 } from './utils/mediaStore';
 import { getLocalVisualRecord, matchesVisualIdDigest, setCloudVisualFetcher } from './lib/visualsStore';
 import { loadGuestFolders, saveGuestFolders, loadGuestNotes, saveGuestNotes } from './demoData';
-import { addToTrash, listTrash, removeFromTrash } from './lib/trash';
+import { addToTrash, clearNoteDeletionGuard, isNoteDeleted, isNotePermanentlyDeleted, listTrash, markNoteDeleted, removeFromTrash } from './lib/trash';
 
 export interface AuthUser {
   uid: string;
@@ -50,6 +50,8 @@ export interface Note {
   createdAt: any; updatedAt?: any; deletedAt?: number; isLocalOnly?: boolean; isImported?: boolean;
   /** Internal outbox marker: an explicit restore may clear a cloud tombstone. */
   restoreRequested?: boolean;
+  /** Internal outbox marker: delete the cloud row instead of upserting a tombstone. */
+  permanentDeleteRequested?: boolean;
 }
 
 export const getTimestampMs = timestampMs;
@@ -280,6 +282,13 @@ const accountSync = createAccountSync({
     assertOwner(uid);
     const table = kind;
     const sb = getSupabase();
+    // A permanent delete is a distinct durable outbox operation. Do not turn
+    // it into an upsert (which would leave a restorable cloud tombstone).
+    if (kind === 'notes' && (data as Note).permanentDeleteRequested) {
+      const { error: deleteErr } = await sb.from('notes').delete().eq('id', data.id).eq('user_id', uid);
+      check(deleteErr, 'Permanently delete note');
+      return { ...data, deletedAt: (data as Note).deletedAt || Date.now() } as Note;
+    }
     const { data: remoteRow, error: readErr } = await sb
       .from(table).select('*').eq('id', data.id).eq('user_id', uid).maybeSingle();
     check(readErr, `Read ${kind}`);
@@ -448,9 +457,15 @@ const stageNote = (userId: string, note: Note, restore = false): Note => {
   const existing = current.find(n => n.id === note.id);
   const { restoreRequested: _previousRestore, ...base } = note;
   const explicitRestore = restore || Boolean(note.restoreRequested || existing?.restoreRequested);
-  // A late editor flush must not resurrect a note that is already in Trash.
-  // Explicit restore is the only non-tombstone write allowed to clear it.
-  if (!note.deletedAt && !explicitRestore && listTrash(userId).some(entry => entry.note.id === note.id)) {
+  // A late editor flush must not resurrect a deleted note. The ID-only guard
+  // outlives Trash expiry and permanent deletion; only an explicit soft
+  // restore can clear it.
+  const permanentlyDeleted = isNotePermanentlyDeleted(userId, note.id);
+  if (permanentlyDeleted && !note.permanentDeleteRequested) {
+    throw new Error('Note was permanently deleted and cannot be restored.');
+  }
+  if (explicitRestore && !permanentlyDeleted) clearNoteDeletionGuard(userId, note.id);
+  if (!note.deletedAt && !explicitRestore && isNoteDeleted(userId, note.id)) {
     throw new Error('Note is deleted. Restore it from Trash before editing.');
   }
   const targetVersion = Math.max(Date.now(), version(note) + 1, (version(existing || note)) + 1);
@@ -511,6 +526,7 @@ export const restoreDeletedNote = async (userId: string, note: Note): Promise<No
   const clean: Note = { ...note, updatedAt: Math.max(Date.now(), version(note) + 1), isLocalOnly: false, isImported: false };
   delete (clean as any).deletedAt;
   const restored = await saveNoteDirect(userId, clean, { restore: true });
+  clearNoteDeletionGuard(userId, note.id);
   removeFromTrash(userId, note.id);
   return restored;
 };
@@ -537,6 +553,39 @@ export const deleteNote = async (userId: string, noteId: string): Promise<void> 
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
     setCloudWarning('Cloud delete is pending. The note is removed in this browser; use Retry cloud sync when connected.');
+  }
+};
+
+/** Permanently remove a note locally and from its owner's cloud row. If the
+ * network is unavailable, the durable purge stays in the outbox and is retried
+ * by retryAccountSync; the ID-only guard prevents stale editor writes. */
+export const permanentlyDeleteNote = async (userId: string, noteId: string): Promise<'deleted' | 'pending'> => {
+  assertOwner(userId);
+  const current = loadGuestNotes(userId);
+  const base = current.find(note => note.id === noteId)
+    || listTrash(userId).find(entry => entry.note.id === noteId)?.note
+    || { id: noteId, folderId: 'general', title: 'Deleted note', sections: [], createdAt: Date.now() } as Note;
+  const now = Date.now();
+  markNoteDeleted(userId, noteId, now, true);
+  const purge = stageNote(userId, {
+    ...base,
+    sections: [],
+    updatedAt: Math.max(now, version(base) + 1),
+    deletedAt: now,
+    permanentDeleteRequested: true,
+  } as Note);
+  // Stage first, then remove the visible local copy. A failed network request
+  // therefore cannot leave a note looking permanently deleted in the UI while
+  // losing the durable operation needed to finish it later.
+  saveGuestNotes(current.filter(note => note.id !== noteId), userId);
+  removeFromTrash(userId, noteId);
+  try {
+    await withTimeout(commitStaged(userId, 'notes', purge) as Promise<unknown>, 15000, 'permanentlyDeleteNote');
+    return 'deleted';
+  } catch (error) {
+    if (currentUser?.uid !== userId) throw error;
+    setCloudWarning('Permanent deletion is pending. The note was removed from this browser; reconnect and use Retry cloud sync to finish.');
+    return 'pending';
   }
 };
 

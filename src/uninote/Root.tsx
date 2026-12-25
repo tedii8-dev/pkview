@@ -39,14 +39,29 @@ class RootErrorBoundary extends React.Component<{ children: ReactNode }, { hasEr
   }
 }
 
+function primeServiceWorkerCache() {
+  if (!('serviceWorker' in navigator)) return;
+  void navigator.serviceWorker.ready.then(registration => {
+    const urls = performance.getEntriesByType('resource')
+      .map(entry => entry.name)
+      .filter(url => {
+        try { return new URL(url, window.location.origin).origin === window.location.origin; }
+        catch { return false; }
+      })
+      .slice(0, 200);
+    registration.active?.postMessage({ type: 'PRIME_CACHE', urls });
+  }).catch(() => undefined);
+}
+
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || process.env.NODE_ENV !== 'production') return;
   navigator.serviceWorker.register('/sw.js').then(registration => {
+    primeServiceWorkerCache();
     const announce = (worker: ServiceWorker | null) => {
       if (!worker || !navigator.serviceWorker.controller) return;
       offerPwaUpdate(async () => {
-        worker.postMessage('SKIP_WAITING');
         navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true });
+        worker.postMessage('SKIP_WAITING');
       });
     };
     if (registration.waiting) announce(registration.waiting);
@@ -61,9 +76,12 @@ export default function Root() {
   const [ready, setReady] = useState(false);
   useEffect(() => {
     let cancelled = false;
+    setupPwa();
+    // Register before vault restoration so a slow/blocked storage handle can
+    // never prevent the offline application shell from being installed.
+    registerServiceWorker();
     (async () => {
       try {
-        setupPwa();
         // Restore the handle before hydrating any store. Permission is queried,
         // never requested during startup, so this cannot trigger a picker prompt.
         await restoreFolderVault();
@@ -81,7 +99,6 @@ export default function Root() {
         console.warn('Vault startup restoration was incomplete', error);
         reportStorageFailure('The saved folder vault could not be restored. Your browser data is still available; reconnect the folder or export a backup.');
       } finally {
-        registerServiceWorker();
         if (!cancelled) setReady(true);
       }
     })();

@@ -8,12 +8,13 @@ let uploadStarted: (() => void) | null = null;
 let session: any = null;
 let delayedGetSession = false;
 let failReads = false;
+let failDeletes = false;
 const authListeners = new Set<(event: string, s: any) => void>();
 
 class Builder {
   table: string;
   filters: [string, any][] = [];
-  op: 'select' | 'upsert' | 'update' = 'select';
+  op: 'select' | 'upsert' | 'update' | 'delete' = 'select';
   payload: any = null;
   singleMode: 'array' | 'single' | 'maybeSingle' = 'array';
   constructor(table: string) { this.table = table; }
@@ -21,11 +22,17 @@ class Builder {
   select() { return this; }
   upsert(row: Row) { this.op = 'upsert'; this.payload = row; return this; }
   update(patch: Row) { this.op = 'update'; this.payload = patch; return this; }
+  delete() { this.op = 'delete'; return this; }
   single() { this.singleMode = 'single'; return this.execute(); }
   maybeSingle() { this.singleMode = 'maybeSingle'; return this.execute(); }
   matched(): Row[] { return tables[this.table].filter(row => this.filters.every(([k, v]) => row[k] === v)); }
   async execute(): Promise<{ data: any; error: any }> {
     if (this.op === 'select' && failReads) return { data: null, error: { message: 'offline test' } };
+    if (this.op === 'delete' && failDeletes) return { data: null, error: { message: 'offline delete test' } };
+    if (this.op === 'delete') {
+      tables[this.table] = tables[this.table].filter(row => !this.filters.every(([key, value]) => row[key] === value));
+      return { data: null, error: null };
+    }
     if (this.op === 'select') return { data: this.singleMode === 'array' ? this.matched() : this.matched()[0] ?? null, error: null };
     if (this.op === 'upsert') {
       const row = this.payload;
@@ -95,13 +102,15 @@ import { registerPreparedVisual } from '../src/uninote/lib/visualsStore';
 import { getCloudWarning } from '../src/uninote/lib/cloudStatus';
 import { mergeVersions } from '../src/uninote/lib/cloudSync';
 import type { Note } from '../src/uninote/supabase';
+import { isNoteDeleted, listTrash } from '../src/uninote/lib/trash';
+import { moveFolderTree } from '../src/uninote/lib/folderGraph';
 
 const uid = 'user-1';
 
 beforeEach(() => {
   tables.folders = []; tables.notes = []; tables.media = []; storage.clear();
   localStorage.clear();
-  uploadGate = null; uploadStarted = null; delayedGetSession = false; failReads = false;
+  uploadGate = null; uploadStarted = null; delayedGetSession = false; failReads = false; failDeletes = false;
   session = { user: { id: uid, email: 'study@example.com', user_metadata: { full_name: 'Study User' } }, access_token: 'fake' };
   sync.observeAuth(() => undefined, () => undefined);
 });
@@ -226,5 +235,57 @@ describe('Sync & auth hardening', () => {
     await sync.retryAccountSync(uid);
     expect(tables.notes.find(row => row.id === note.id)?.deleted_at).toBeTypeOf('number');
     expect(tables.folders.filter(row => row.id === root.id || row.id === child.id).every(row => typeof row.deleted_at === 'number')).toBe(true);
+  });
+
+  it('permanently deletes a note from Trash, cloud, and stale editor writes', async () => {
+    const note = await sync.createNote(uid, 'general', 'Purge me', [{ id: 's1', title: 'S', content: 'x' }]);
+    await sync.deleteNote(uid, note.id);
+    expect(listTrash(uid).some(entry => entry.note.id === note.id)).toBe(true);
+    await expect(sync.permanentlyDeleteNote(uid, note.id)).resolves.toBe('deleted');
+    expect(tables.notes.some(row => row.id === note.id)).toBe(false);
+    expect(listTrash(uid).some(entry => entry.note.id === note.id)).toBe(false);
+    expect(isNoteDeleted(uid, note.id)).toBe(true);
+    await expect(sync.saveNoteDirect(uid, { ...note, title: 'Late stale write' })).rejects.toThrow(/permanently deleted/i);
+  });
+
+  it('keeps a permanent purge durable offline and finishes it on retry', async () => {
+    const note = await sync.createNote(uid, 'general', 'Purge offline', [{ id: 's1', title: 'S', content: 'x' }]);
+    await sync.deleteNote(uid, note.id);
+    failDeletes = true;
+    await expect(sync.permanentlyDeleteNote(uid, note.id)).resolves.toBe('pending');
+    expect(listTrash(uid).some(entry => entry.note.id === note.id)).toBe(false);
+    expect(tables.notes.some(row => row.id === note.id)).toBe(true);
+    failDeletes = false;
+    await sync.retryAccountSync(uid);
+    expect(tables.notes.some(row => row.id === note.id)).toBe(false);
+    await expect(sync.saveNoteDirect(uid, { ...note, title: 'Must not resurrect' })).rejects.toThrow(/permanently deleted/i);
+  });
+});
+
+describe('Folder tree hardening', () => {
+  const folders = [
+    { id: 'root', parentId: null, level: 1 },
+    { id: 'child', parentId: 'root', level: 2 },
+    { id: 'grandchild', parentId: 'child', level: 3 },
+    { id: 'other', parentId: null, level: 1 },
+  ];
+
+  it('updates every moved descendant level without mutating the source', () => {
+    const moved = moveFolderTree(folders, 'child', 'other');
+    expect(moved.map(({ id, parentId, level }) => ({ id, parentId, level }))).toEqual([
+      { id: 'root', parentId: null, level: 1 },
+      { id: 'child', parentId: 'other', level: 2 },
+      { id: 'grandchild', parentId: 'child', level: 3 },
+      { id: 'other', parentId: null, level: 1 },
+    ]);
+    expect(folders[1]).toMatchObject({ parentId: 'root', level: 2 });
+    expect(moved.map(folder => folder.level)).toEqual([1, 2, 3, 1]);
+  });
+
+  it('repairs stale descendant levels and rejects cyclic moves', () => {
+    const stale = folders.map(folder => folder.id === 'grandchild' ? { ...folder, level: 99 } : folder);
+    expect(moveFolderTree(stale, 'root', 'other').find(folder => folder.id === 'grandchild')?.level).toBe(4);
+    expect(moveFolderTree(folders, 'root', 'grandchild')).toBe(folders);
+    expect(moveFolderTree(folders, 'missing', null)).toBe(folders);
   });
 });

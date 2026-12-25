@@ -5,7 +5,7 @@ import { READING_FONTS, normalizeReadingFont, readingFontStack } from './lib/rea
 import { backupHtml } from './lib/htmlExport';
 import { getPwaState, subscribePwa, installPwa, applyPwaUpdate } from './lib/pwa';
 import { getMediaReferences } from './lib/mediaPromotion';
-import { listTrash, addToTrash, removeFromTrash, takeFromTrash, type TrashEntry } from './lib/trash';
+import { listTrash, addToTrash, removeFromTrash, takeFromTrash, isNoteDeleted, markNoteDeleted, type TrashEntry } from './lib/trash';
 import { authTransitionGuard } from './lib/cloudSync';
 import { getCloudWarning, subscribeCloudStatus, setCloudWarning } from './lib/cloudStatus';
 import { readLocalValue } from './lib/localPersistence';
@@ -18,13 +18,13 @@ import { THEMES, normalizeTheme, type ThemeId } from './lib/themes';
 import { extractYouTubeId } from './lib/youtube';
 export { extractYouTubeId } from './lib/youtube';
 import { renderContent, getMediaLayoutStyles } from './lib/renderContent';
-import { canMoveFolder, getFolderAncestors, collectFolderIds } from './lib/folderGraph';
+import { canMoveFolder, getFolderAncestors, collectFolderIds, moveFolderTree } from './lib/folderGraph';
 import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, ChangeEvent, ClipboardEvent } from 'react';
 import {
   getSupabaseAuth, observeAuth, signInWithEmail, signUpWithEmail, completeRedirectSignIn, logout, retryAccountSync,
-  createFolder, renameFolder, deleteFolderRecursive, getAllFolders, moveFolder, uploadVaultBlob, uploadVaultVisual,
+  createFolder, renameFolder, deleteFolderRecursive, getAllFolders, uploadVaultBlob, uploadVaultVisual,
   getAllNotes, createNote, updateNote, deleteNote, subscribeFolders, subscribeNotes,
-  uploadImageFile, saveNoteDirect, saveFolderDirect, stageNoteForSync, stageFolderForSync, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote,
+  uploadImageFile, saveNoteDirect, saveFolderDirect, stageNoteForSync, stageFolderForSync, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote, permanentlyDeleteNote,
   type AuthUser, type Folder, type Note, type NoteSection,
 } from './supabase';
 import {
@@ -312,7 +312,46 @@ export default function App() {
     else showToast('Note restored from Trash.', 'success');
     void fetchItems(user?.uid ?? 'guest_user', currentParentId);
   };
-  const handleEmptyTrashItem = (noteId: string) => { removeFromTrash(user?.uid, noteId); setTrashEntries(listTrash(user?.uid)); showToast('Removed from Trash permanently.', 'info'); };
+  const handleEmptyTrashItem = (noteId: string) => {
+    if (!listTrash(user?.uid).some(entry => entry.note.id === noteId)) return;
+    setConfirmModal({
+      isOpen: true,
+      title: 'Delete note forever?',
+      message: 'This permanently removes the note and its Trash copy. This cannot be undone.',
+      confirmLabel: 'Delete forever',
+      variant: 'danger',
+      onConfirm: () => { void confirmEmptyTrashItem(noteId); },
+      onCancel: () => setConfirmModal(null),
+    });
+  };
+
+  async function confirmEmptyTrashItem(noteId: string) {
+    const uid = user?.uid;
+    if (selectedNoteRef.current?.id === noteId) handleCloseNote();
+    try {
+      const result = user ? await permanentlyDeleteNote(user.uid, noteId) : 'deleted';
+      if (!user) {
+        markNoteDeleted(uid, noteId, Date.now(), true);
+        removeFromTrash(uid, noteId);
+        const current = loadGuestNotes(uid).filter(note => note.id !== noteId);
+        saveGuestNotes(current, uid);
+        setAllVaultNotes(current);
+      }
+      setAllVaultNotes(prev => prev.filter(note => note.id !== noteId));
+      setNotes(prev => prev.filter(note => note.id !== noteId));
+      setTrashEntries(listTrash(uid));
+      setConfirmModal(null);
+      showToast(
+        result === 'pending'
+          ? 'Note removed from Trash. Permanent cloud deletion will retry when connected.'
+          : 'Note permanently deleted.',
+        result === 'pending' ? 'info' : 'success',
+      );
+    } catch (error: any) {
+      setConfirmModal(null);
+      showToast(`Could not permanently delete note: ${error?.message || String(error)}`, 'error');
+    }
+  }
   const [mediaHealth, setMediaHealth] = useState<{ ready: number; missing: number; pending: number } | null>(null);
   useEffect(() => {
     if (!isUserDrawerOpen || !user) { if (!isUserDrawerOpen) setMediaHealth(null); return; }
@@ -1127,28 +1166,28 @@ export default function App() {
       showToast('Cannot move a folder into itself, a descendant, or an invalid folder tree.', 'error');
       return;
     }
-    let newLevel = 1;
-    if (newParentId) {
-      const parent = allFolders.find(f => f.id === newParentId);
-      if (parent) {
-        newLevel = (parent.level || 1) + 1;
-      }
-    }
+    const updated = moveFolderTree(allFolders, folderId, newParentId);
+    const moved = updated.find(folder => folder.id === folderId);
+    if (!moved) return;
 
     if (!user) {
-      const updated = loadGuestFolders().map(f => f.id === folderId ? { ...f, parentId: newParentId, level: newLevel } : f);
       saveGuestFolders(updated);
       setAllFolders(updated);
       setMovingFolder(null);
       return;
     }
 
-    setAllFolders(prev => prev.map(f => f.id === folderId ? { ...f, parentId: newParentId, level: newLevel } : f));
+    setAllFolders(updated);
     setMovingFolder(null);
     try {
-      await moveFolder(user.uid, folderId, newParentId, newLevel);
+      const changed = updated.filter((folder, index) => folder !== allFolders[index] && (folder.parentId !== allFolders[index].parentId || folder.level !== allFolders[index].level));
+      for (const folder of changed) {
+        if (accountUidRef.current !== user.uid) return;
+        await saveFolderDirect(user.uid, folder);
+      }
     } catch (err) {
       console.warn("Move folder sync:", err);
+      showToast('Move saved locally; cloud sync will retry. Check connectivity and use Retry cloud sync.', 'error');
     }
   };
 
@@ -1453,7 +1492,7 @@ export default function App() {
     const activeUid = user ? user.uid : undefined;
     // The editor can flush during unmount or after a delete confirmation. Do
     // not let that late write recreate a note that is already in Trash.
-    if (listTrash(activeUid).some(entry => entry.note.id === noteId)) return;
+    if (isNoteDeleted(activeUid, noteId)) return;
     const targetBase = selectedNoteRef.current?.id === noteId ? selectedNoteRef.current
       : loadGuestNotes(user?.uid).find(item => item.id === noteId);
     if (!targetBase) return;
@@ -2333,7 +2372,7 @@ export default function App() {
                           </h1>
 
                           <p className="text-muted text-base sm:text-lg font-normal leading-relaxed mb-7 max-w-xl">
-                            A distraction-free thinking environment built for mathematical research, lecture notebooks, and organized thought.
+                            Learn, think and note
                           </p>
 
                           <div className="flex flex-wrap items-center gap-3">
@@ -2574,16 +2613,6 @@ export default function App() {
                             <div className="flex flex-col items-center justify-center py-12 border-2 border-dashed border-white/10 rounded-3xl bg-white/[0.01]">
                               <FolderIcon className="w-8 h-8 text-neutral-600 mb-3" />
                               <p className="text-neutral-400 text-sm font-medium">No folders created yet.</p>
-                              <button
-                                onClick={() => {
-                                  setIsCreating('folder');
-                                  setCreateParentId(null);
-                                  setCreateLevel(1);
-                                }}
-                                className="mt-3 text-accent text-sm font-bold hover:underline cursor-pointer"
-                              >
-                                Create your first folder
-                              </button>
                             </div>
                           )}
                         </div>
@@ -2613,6 +2642,7 @@ export default function App() {
                           </div>
                           <div className="flex items-center gap-2.5">
                             <button
+                              data-testid="folder-new-subfolder"
                               onClick={() => {
                                 setIsCreating('folder');
                                 setCreateParentId(currentFolder.id);
@@ -2624,6 +2654,7 @@ export default function App() {
                               <span>Subfolder</span>
                             </button>
                             <button
+                              data-testid="folder-new-note"
                               onClick={() => {
                                 setIsCreating('note');
                                 setCreateParentId(currentFolder.id);
@@ -2645,17 +2676,6 @@ export default function App() {
                                 {notes.length}
                               </span>
                             </div>
-                            {notes.length > 0 && (
-                              <button
-                                onClick={() => {
-                                  setIsCreating('note');
-                                  setCreateParentId(currentFolder.id);
-                                }}
-                                className="text-xs font-bold text-accent hover:underline flex items-center gap-1 cursor-pointer"
-                              >
-                                <Plus className="w-3.5 h-3.5" /> Add Note
-                              </button>
-                            )}
                           </div>
 
                           {notes.length > 0 ? (
@@ -2736,29 +2756,6 @@ export default function App() {
                               <p className="text-xs text-text/50 max-w-sm mt-1">
                                 Create your first note or subfolder to begin organizing thoughts here.
                               </p>
-                              <div className="flex items-center gap-3 mt-4">
-                                <button
-                                  onClick={() => {
-                                    setIsCreating('note');
-                                    setCreateParentId(currentFolder.id);
-                                  }}
-                                  className="flex items-center gap-2 py-2 px-4 rounded-xl bg-accent text-on-accent text-sm font-bold hover:bg-accent/90 transition-all shadow-md cursor-pointer"
-                                >
-                                  <Plus className="w-4 h-4 stroke-[3]" />
-                                  <span>Create First Note</span>
-                                </button>
-                                <button
-                                  onClick={() => {
-                                    setIsCreating('folder');
-                                    setCreateParentId(currentFolder.id);
-                                    setCreateLevel((currentFolder.level || 1) + 1);
-                                  }}
-                                  className="flex items-center gap-2 py-2 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-text text-sm font-semibold transition-all cursor-pointer"
-                                >
-                                  <FolderIcon className="w-4 h-4 text-accent" />
-                                  <span>Add Subfolder</span>
-                                </button>
-                              </div>
                             </div>
                           )}
                         </div>
@@ -2773,16 +2770,6 @@ export default function App() {
                                   {subfolders.length}
                                 </span>
                               </div>
-                              <button
-                                onClick={() => {
-                                  setIsCreating('folder');
-                                  setCreateParentId(currentFolder.id);
-                                  setCreateLevel((currentFolder.level || 1) + 1);
-                                }}
-                                className="text-xs font-bold text-accent hover:underline flex items-center gap-1 cursor-pointer"
-                              >
-                                <Plus className="w-3.5 h-3.5" /> New Subfolder
-                              </button>
                             </div>
 
                             <div className="flex flex-col gap-2">
@@ -2857,7 +2844,7 @@ export default function App() {
             </main>
           </motion.div>
         </AnimatePresence>
-      {exportTarget && <div className="fixed inset-0 z-[120] bg-black/70 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Export notes">
+      {exportTarget && <div className="fixed inset-0 z-[200] bg-black/70 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Export notes">
         <div className="bg-surface text-text border border-subtle rounded-2xl p-6 w-full max-w-md space-y-4">
           <h2 className="font-bold text-xl">Export {exportTarget.notes.length} note(s)</h2>
           <p className="text-sm text-muted">JSON includes all selected notes, folders, timestamps and local image Blobs. Markdown and HTML include all selected sections. External URLs remain external.</p>
@@ -6285,9 +6272,9 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Settings Modal */}
-      <AnimatePresence>
-        {settingsOpen && (
+      {/* Settings Modal: unmount immediately during an overlay handoff so an
+          exiting Preferences panel can never intercept Export clicks. */}
+      {settingsOpen && (
           <>
             <motion.div
               initial={{ opacity: 0 }}
@@ -6372,9 +6359,6 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                       );
                     })}
                   </div>
-                  <p className="text-[11px] text-text/40 leading-relaxed">
-                    All fonts are built into the app and work offline. Serif choices get slightly looser line spacing for comfortable long reading.
-                  </p>
                 </div>
 
                 <div className="space-y-4">
@@ -6453,8 +6437,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
               </div>
             </motion.div>
           </>
-        )}
-      </AnimatePresence>
+      )}
 
       <YouTubeModal
         isOpen={isYouTubeModalOpen}

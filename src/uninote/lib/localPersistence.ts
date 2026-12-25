@@ -139,7 +139,7 @@ export async function hydrateLocalStore(): Promise<void> {
     const legacyKeys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key && /^(uninote_(guest_|notes_|folders_|trash_|conflicts_|legacy_|media_outbox|media_receipts)|aetheria_settings)/.test(key)) legacyKeys.push(key);
+      if (key && /^(uninote_(guest_|notes_|folders_|trash_|deleted_note_ids_|outbox_|conflicts_|legacy_|media_outbox|media_receipts)|aetheria_settings)/.test(key)) legacyKeys.push(key);
     }
     for (const key of legacyKeys) {
       const value = lsGet(key);

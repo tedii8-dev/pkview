@@ -47,4 +47,21 @@ describe('UI smoke guards', () => {
     expect(app).not.toContain('Sign in with Google');
     expect(app).not.toContain('from \'./firebase\'');
   });
+
+  it('keeps one folder creation pair and removes the requested redundant copy', () => {
+    const app = readFileSync(resolve(__dirname, '../src/uninote/App.tsx'), 'utf8');
+    const modals = readFileSync(resolve(__dirname, '../src/uninote/components/modals.tsx'), 'utf8');
+    expect(app).toContain('Learn, think and note');
+    expect(app).not.toContain('A distraction-free thinking environment');
+    expect(app).not.toContain('Create First Note');
+    expect(app).not.toContain('Create your first folder');
+    expect(app.match(/data-testid="folder-new-note"/g)).toHaveLength(1);
+    expect(app.match(/data-testid="folder-new-subfolder"/g)).toHaveLength(1);
+    expect(app).not.toContain('All fonts are built into the app');
+    expect(app).not.toContain('Serif choices get slightly');
+    expect(app).toContain('{settingsOpen && (');
+    expect(modals).not.toContain('Upload simulation folder / ZIP');
+    expect(modals).not.toContain('Multi-file folders are bundled into one interactive visual');
+    expect(modals).toContain('Choose folder');
+  });
 });
