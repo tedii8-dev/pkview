@@ -1,0 +1,23 @@
+# dependencies and build output
+node_modules/
+.next/
+out/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Generated offline project-compiler assets (recreated by prepare:project-runtime)
+public/pk-project-vendor.js
+public/pk-project-vendor-manifest.json
+public/pk-tailwind-browser.js
+
+# local environment / secrets
+.env
+.env.*
+!.env.example
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
