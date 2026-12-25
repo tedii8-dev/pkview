@@ -60,6 +60,13 @@ const cleanRef = (ref: string): string | null => {
   try { return normalizeBundlePath(decodeURIComponent(withoutQuery)); } catch { return normalizeBundlePath(withoutQuery); }
 };
 
+const attrValue = (attrs: string, name: string): string | null => {
+  const quoted = attrs.match(new RegExp(`\\b${name}\\s*=\\s*(["'])([^"']+)\\1`, 'i'));
+  if (quoted) return quoted[2];
+  const bare = attrs.match(new RegExp(`\\b${name}\\s*=\\s*([^\\s>]+)`, 'i'));
+  return bare ? bare[1] : null;
+};
+
 const escapeScriptClose = (text: string) => text.replace(/<\/script/gi, '<\\/script');
 const escapeStyleClose = (text: string) => text.replace(/<\/style/gi, '<\\/style');
 const mimeFor = (path: string, blob: Blob) =>
@@ -156,53 +163,114 @@ export async function bundleVisualFolder(
       || (/^index\.html?$/i.test(a.path) ? -1 : /^index\.html?$/i.test(b.path) ? 1 : 0)
       || a.path.localeCompare(b.path))[0];
   if (!htmlEntry) throw new Error('A simulation folder needs an index.html (or another .html entry file).');
+  const htmlDir = htmlEntry.path.includes('/')
+    ? htmlEntry.path.slice(0, htmlEntry.path.lastIndexOf('/') + 1).toLowerCase()
+    : '';
   const assets = new Map<string, Asset>();
+  const byBasename = new Map<string, Asset[]>();
   for (const item of clean) {
     if (item === htmlEntry) continue;
     const asset = await readAsset(item.path, item.blob);
     assets.set(asset.lower, asset);
-    // Also address assets relative to the entry's directory (e.g. js/app.js -> app.js).
-    const short = item.path.includes('/') ? item.path.split('/').slice(1).join('/').toLowerCase() : null;
-    if (short && !assets.has(short)) assets.set(short, asset);
+    // Suffix aliases let HTML reference `js/app.js` or `app.js` regardless of
+    // the top-level folder name used by the ZIP archive.
+    const parts = asset.lower.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const alias = parts.slice(i).join('/');
+      if (!assets.has(alias)) assets.set(alias, asset);
+    }
+    const base = parts[parts.length - 1];
+    const bucket = byBasename.get(base) || [];
+    bucket.push(asset);
+    byBasename.set(base, bucket);
   }
 
   const findAsset = (ref: string): Asset | null => {
     const key = cleanRef(ref);
     if (!key) return null;
-    return assets.get(key.toLowerCase()) || assets.get(key.replace(/^.*\//, '').toLowerCase()) || null;
+    const lower = key.toLowerCase();
+    const direct = assets.get(lower) || (htmlDir ? assets.get(htmlDir + lower) : null);
+    if (direct) return direct;
+    const base = lower.replace(/^.*\//, '');
+    const candidates = byBasename.get(base);
+    if (!candidates?.length) return null;
+    // Deterministic: prefer the shallowest path, then lexicographic order.
+    return [...candidates].sort((a, b) =>
+      a.lower.split('/').length - b.lower.split('/').length || a.lower.localeCompare(b.lower))[0];
+  };
+
+  // Turn relative ES module imports into self-contained data: URLs so a
+  // multi-file ESM simulation runs inside the opaque-origin iframe too.
+  const base64Map = new Map<string, string>();
+  const inlineModuleImports = async (code: string, seen: Set<string>): Promise<string> => {
+    let out = '';
+    const pattern = /(from\s*|import\s*\(\s*)(["'])(\.\.?\/[^"']+)\2/gi;
+    let last = 0;
+    for (const match of code.matchAll(pattern)) {
+      const at = match.index || 0;
+      const prefix = match[1];
+      const quote = match[2];
+      const spec = match[3];
+      const dep = findAsset(spec);
+      out += code.slice(last, at);
+      last = at + match[0].length;
+      if (!dep || dep.text === undefined || seen.has(dep.lower)) {
+        out += match[0];
+        continue;
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(dep.lower);
+      const nested = await inlineModuleImports(dep.text, nextSeen);
+      let url = base64Map.get(nested);
+      if (!url) {
+        url = await toDataUrl('text/javascript', new TextEncoder().encode(nested));
+        base64Map.set(nested, url);
+      }
+      out += `${prefix}${quote}${url}${quote}`;
+    }
+    return out + code.slice(last);
   };
 
   let html = new TextDecoder().decode(new Uint8Array(await htmlEntry.blob.arrayBuffer()));
 
-  // Inline <script src="local.js"> while preserving type="module"/defer/etc.
-  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs: string, inner: string) => {
-    const srcMatch = attrs.match(/\bsrc\s*=\s*(["'])([^"']+)\1/i);
-    if (!srcMatch) return full;
-    const asset = findAsset(srcMatch[2]);
-    if (!asset || asset.text === undefined) return full;
-    if (/\btype\s*=\s*["']module["']/i.test(attrs) && /(?:^|[\s;])(?:import|export)\s+(?:[\w*{}\s,]+from\s*)?["']\.\//m.test(asset.text)) {
-      throw new Error(`Relative ES module imports in ${asset.path} cannot be bundled; use classic scripts or a single-file module.`);
-    }
-    const stripped = attrs.replace(/\bsrc\s*=\s*(["'])[^"']+\1/i, '').replace(/\s+/g, ' ');
-    return `<script${stripped}>${escapeScriptClose(inner + '\n' + asset.text)}</script>`;
-  });
+  // Some archives use XHTML-style self-closing script tags; normalise them so
+  // the inliner below sees a proper closing tag.
+  html = html.replace(/<script\b([^>]*?)\s*\/>/gi, '<script$1></script>');
 
-  // Inline <link rel="stylesheet" href="a.css">.
-  html = html.replace(/<link\b([^>]*)\brel\s*=\s*(["'])stylesheet\2([^>]*)>/gi, (full, before: string, _q: string, after: string) => {
-    const hrefMatch = `${before}${after}`.match(/\bhref\s*=\s*(["'])([^"']+)\1/i);
-    if (!hrefMatch) return full;
-    const asset = findAsset(hrefMatch[2]);
+  // Inline <script src="local.js"> while preserving type="module"/defer/etc.
+  const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
+  for (const match of scriptTags) {
+    const [full, attrs, inner] = match;
+    const src = attrValue(attrs, 'src');
+    if (!src) continue;
+    const asset = findAsset(src);
+    if (!asset || asset.text === undefined) continue;
+    const body = /\btype\s*=\s*["']module["']/i.test(attrs)
+      ? await inlineModuleImports(asset.text, new Set([asset.lower]))
+      : asset.text;
+    const stripped = attrs.replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, '').replace(/\s+/g, ' ');
+    html = html.replace(full, `<script${stripped}>${escapeScriptClose(inner + '\n' + body)}</script>`);
+  }
+
+  // Inline <link rel="stylesheet" href="a.css"> regardless of attribute order.
+  html = html.replace(/<link\b([^>]*)>/gi, (full, attrs: string) => {
+    if (!/\brel\s*=\s*(?:"stylesheet"|'stylesheet'|stylesheet\b)/i.test(attrs)) return full;
+    const href = attrValue(attrs, 'href');
+    if (!href) return full;
+    const asset = findAsset(href);
     if (!asset || asset.text === undefined) return full;
     return `<style>${escapeStyleClose(asset.text)}</style>`;
   });
 
   // Rewrite media src / href attributes to data URLs.
   html = html.replace(/<(img|audio|video|source|image)\b([^>]*)>/gi, (full, tag: string, attrs: string) => {
-    const srcMatch = attrs.match(/\b(?:src|href|xlink:href)\s*=\s*(["'])([^"']+)\1/i);
-    if (!srcMatch) return full;
-    const asset = findAsset(srcMatch[2]);
+    const attr = attrs.match(/\b(src|href|xlink:href)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i);
+    if (!attr) return full;
+    const ref = attr[0].match(/\=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    const asset = findAsset(ref?.[1] || ref?.[2] || ref?.[3] || '');
     if (!asset?.dataUrl) return full;
-    const next = attrs.replace(/\b(?:src|href|xlink:href)\s*=\s*(["'])[^"']+\1/i, `src="${asset.dataUrl}"`);
+    const name = attr[1];
+    const next = attrs.replace(/\b(?:src|href|xlink:href)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `${name}="${asset.dataUrl}"`);
     return `<${tag}${next}>`;
   });
 
@@ -212,18 +280,26 @@ export async function bundleVisualFolder(
       const asset = findAsset(ref);
       return asset?.dataUrl ? `url("${asset.dataUrl}")` : urlFull;
     });
-    return full.replace(css, next);
+    return full.replace(css, () => next);
   });
 
-  // Detect unresolved relative ES module imports in inline module scripts.
-  if (/<script\b[^>]*\btype\s*=\s*["']module["'][^>]*>[\s\S]*?\bimport\s+[\w*{}\s,]*from\s*["']\.\//i.test(html)) {
-    throw new Error('Relative ES module imports cannot be bundled; combine the module into one file or use classic scripts.');
+  // Inline module scripts may themselves import relative files.
+  const moduleScripts = [...html.matchAll(/(<script\b[^>]*\btype\s*=\s*["']module["'][^>]*>)([\s\S]*?)(<\/script\s*>)/gi)];
+  for (const match of moduleScripts) {
+    const [full, open, body, close] = match;
+    html = html.replace(full, `${open}${await inlineModuleImports(body, new Set())}${close}`);
   }
 
   // In-memory asset map + fetch() shim so JS doing fetch('./data.json') works.
   const assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }> = {};
   for (const [key, asset] of assets) {
     assetMap[key] = { mime: asset.mime, ...(asset.text !== undefined ? { text: asset.text } : {}), dataUrl: asset.dataUrl };
+  }
+  for (const [base, candidates] of byBasename) {
+    if (assetMap[base]) continue;
+    const asset = [...candidates].sort((a, b) =>
+      a.lower.split('/').length - b.lower.split('/').length || a.lower.localeCompare(b.lower))[0];
+    assetMap[base] = { mime: asset.mime, ...(asset.text !== undefined ? { text: asset.text } : {}), dataUrl: asset.dataUrl };
   }
   const prelude = `<script>(function(){try{
 var A=${JSON.stringify(assetMap).replace(/<\/script/gi, '<\\/script')};

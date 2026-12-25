@@ -407,25 +407,32 @@ function report(m){try{parent.postMessage({__pkVisualBridge:1,type:'runtime-erro
     var close=document.createElement('button');close.type='button';close.textContent='×';close.setAttribute('aria-label','Dismiss error');close.style.cssText='background:none;border:0;color:#fecaca;font-size:16px;cursor:pointer;line-height:1';close.onclick=function(){box.remove();};
     box.appendChild(text);box.appendChild(close);(document.body||document.documentElement).appendChild(box);
   }catch(_){}}
-window.addEventListener('error',function(e){report((e.message||(e.error&&e.error.message)||'Unknown script error')+(e.lineno?' (line '+e.lineno+')':''));});
+window.addEventListener('error',function(e){var t=e.target;if(t&&t!==window&&(t.tagName==='SCRIPT'||t.tagName==='LINK'||t.tagName==='IMG')){var local=t.getAttribute('src')||t.getAttribute('href')||'';report('Could not load "'+local+'" — include that file in the same ZIP or folder as the simulation.');return;}report((e.message||(e.error&&e.error.message)||'Unknown script error')+(e.lineno?' (line '+e.lineno+')':''));},true);
 window.addEventListener('unhandledrejection',function(e){report('Unhandled promise rejection: '+(e.reason&&e.reason.message||e.reason));});
 window.addEventListener('wheel',function(e){parent.postMessage({__pkVisualBridge:1,type:'wheel',deltaY:e.deltaY,ctrlKey:!!e.ctrlKey},'*')},{passive:true});
 window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBridge:1,type:'dblclick'},'*')});
 }catch(_){}})();<\/script>`;
+
+// Dark fallback document background: a simulation whose CSS or scripts fail
+// to load must never appear as an unexplained white blank rectangle. Later
+// author styles override this because it is injected first in <head>.
+const FALLBACK_BG_STYLE = '<style>html,body{background:#0c0c0e;color:#e8eaed}</style>';
 
 export function injectVisualBridge(html: string): string {
   if (html.includes('__pkVisualBridge')) return html;
   const headOpen = html.match(/<head\b[^>]*>/i);
   if (headOpen && headOpen.index !== undefined) {
     const at = headOpen.index + headOpen[0].length;
-    return html.slice(0, at) + BRIDGE_SCRIPT + html.slice(at);
+    return html.slice(0, at) + FALLBACK_BG_STYLE + BRIDGE_SCRIPT + html.slice(at);
   }
   const htmlOpen = html.match(/<html\b[^>]*>/i);
   if (htmlOpen && htmlOpen.index !== undefined) {
+    // Inject *after* <html> (and thus after any <!doctype>), never before it:
+    // a prepended <head></head><!doctype html><html> chain is invalid markup.
     const at = htmlOpen.index + htmlOpen[0].length;
-    return `<head>${BRIDGE_SCRIPT}</head>` + html.slice(0, at) + html.slice(at);
+    return html.slice(0, at) + FALLBACK_BG_STYLE + BRIDGE_SCRIPT + html.slice(at);
   }
-  return BRIDGE_SCRIPT + html;
+  return `<head>${FALLBACK_BG_STYLE}</head>` + BRIDGE_SCRIPT + html;
 }
 
 /** Wrap an HTML fragment (no <html> shell) in a minimal runnable document. */

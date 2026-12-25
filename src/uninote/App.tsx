@@ -46,7 +46,7 @@ import {
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import { getAvatarUrl } from './lib/userIdentity';
-import { attachVisualStatusHandlers, clearRecoveredVisualErrors } from './lib/visualErrorHandlers';
+import { attachVisualStatusHandlers, attachVisualLoadFallback, clearRecoveredVisualErrors } from './lib/visualErrorHandlers';
 import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
@@ -54,7 +54,7 @@ import { bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVi
 import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
 import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf, normalizeSvgDocument, repairVisualBlob } from './lib/visualMarker';
 import { detectRunnableCodePaste, isZipBlob } from './lib/codeHygiene';
-import { planPackImport, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
+import { planPackImport, looksLikeStudyPackZip, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
 import { useVisualRevision } from './hooks/useVisualRevision';
 import JSZip from 'jszip';
 import TurndownService from 'turndown';
@@ -1427,7 +1427,7 @@ export default function App() {
     setExportCurrentOnly(false);
     const folders = loadGuestFolders(user?.uid); const included = new Set<string>(); let parent = latest.folderId;
     while (parent && !included.has(parent)) { included.add(parent); parent = folders.find(folder => folder.id === parent)?.parentId || ''; }
-    setExportTarget({ notes: [latest], folders: folders.filter(folder => included.has(folder.id)), title: latest.title, sectionIndex: currentSectionIndex });
+    setExportTarget({ notes: [latest], folders: folders.filter(folder => included.has(folder.id)), title: latest.title, sectionIndex: currentSectionIndex }); window.dispatchEvent(new Event('pk-close-media-overlay'));
   };
   const exportNotes = async (format: 'json' | 'md' | 'html', chooseFolder = false) => {
     if (!exportTarget || isExporting) return;
@@ -1456,12 +1456,12 @@ export default function App() {
   const handleImportVault = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]; event.target.value = '';
     if (!file) return;
+    if (/\.zip$/i.test(file.name)) { await handleImportZip(file); return; }
     editorFlushRef.current?.();
     const uid = user?.uid;
     try {
       if (file.size > 50 * 1024 * 1024) throw new Error('Import exceeds 50 MB; split the backup into smaller vaults.');
       const raw = await file.text();
-      if (/\.zip$/i.test(file.name)) { await handleImportZip({ target: { files: [file], value: '' } } as unknown as ChangeEvent<HTMLInputElement>); return; }
       const parsed = /\.json$/i.test(file.name) ? JSON.parse(raw) : { title: file.name.replace(/\.[^.]+$/, ''), content: raw };
       const existingFolders = loadGuestFolders(uid);
       const destination = currentParentId || existingFolders.find(folder => !folder.parentId)?.id || `folder_${crypto.randomUUID()}`;
@@ -1514,9 +1514,7 @@ export default function App() {
     } catch (err: any) { if ((uid || null) === accountUidRef.current) showToast(`Failed to import file: ${err.message}`, 'error'); }
   };
 
-  const handleImportZip = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]; event.target.value = '';
-    if (!file) return;
+  const handleImportZip = async (file: File, opts?: { silent?: boolean }): Promise<boolean> => {
     editorFlushRef.current?.();
     const uid = user?.uid;
     try {
@@ -1552,15 +1550,22 @@ export default function App() {
         }
       }
       setAllFolders(nextFolders); setAllVaultNotes(nextNotes);
-      if (plan.skipped.length) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
+      if (plan.skipped.length && !opts?.silent) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
       const detail = plan.skipped.slice(0, 4).map(x => `${x.path.split('/').pop()} (${x.reason})`).join('; ');
-      showToast(`Study pack imported: ${plan.imported.length} file(s)${plan.imported.length ? ' — ' + plan.imported.slice(0, 3).join(', ') : ''}.${plan.skipped.length ? ` Skipped: ${detail}${plan.skipped.length > 4 ? ` +${plan.skipped.length - 4} more` : ''}` : ''}`, 'success');
+      if (!opts?.silent) showToast(`Study pack imported: ${plan.imported.length} file(s)${plan.imported.length ? ' — ' + plan.imported.slice(0, 3).join(', ') : ''}.${plan.skipped.length ? ` Skipped: ${detail}${plan.skipped.length > 4 ? ` +${plan.skipped.length - 4} more` : ''}` : ''}`, 'success');
       addToRecentNotes(plan.note.id);
       handleSelectNote(plan.note, 0, 0);
       setSyncStatus(folderSaved && notesSaved ? 'local' : 'error');
+      return true;
     } catch (err: any) {
-      if ((uid || null) === accountUidRef.current) showToast(`Study pack import failed: ${err.message}`, 'error');
+      if ((uid || null) === accountUidRef.current && !opts?.silent) showToast(`Study pack import failed: ${err.message}`, 'error');
+      return false;
     }
+  };
+
+  const handleImportZipInput = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]; event.target.value = '';
+    if (file) await handleImportZip(file);
   };
 
   const handleKeepNote = async (targetSections?: NoteSection[]) => {
@@ -1932,7 +1937,7 @@ export default function App() {
                         <label className="w-full flex items-center gap-3 p-3.5 rounded-xl bg-white/[0.04] border border-white/10 hover:bg-white/[0.08] text-text font-medium text-sm transition-all cursor-pointer shadow-sm">
                           <Package className="w-4 h-4 text-violet-400" />
                           <span>Import Study Pack (.zip)</span>
-                          <input type="file" accept=".zip" onChange={(e) => { void handleImportZip(e); setIsUserDrawerOpen(false); }} className="hidden" />
+                          <input type="file" accept=".zip" onChange={(e) => { void handleImportZipInput(e); setIsUserDrawerOpen(false); }} className="hidden" />
                         </label>
                       </div>
 
@@ -1944,7 +1949,7 @@ export default function App() {
                         }}><Download className="inline w-4 h-4 mr-2" />{pwa.installed ? 'Pk-Note installed' : 'Install Pk-Note'}</button>
                         <button className="w-full p-3 rounded-xl border border-white/10 text-left" onClick={() => {
                           editorFlushRef.current?.(); setExportCurrentOnly(false);
-                          setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false);
+                          setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay'));
                         }}><Download className="inline w-4 h-4 mr-2" />Export all notes & folders</button>
                       </div>
                       {/* Sync & Media health center */}
@@ -1965,7 +1970,7 @@ export default function App() {
                           </div>}
                           <div className="flex gap-2 pt-1">
                             {user && <button onClick={() => { void handleSyncLocalToCloud(); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Retry cloud sync</button>}
-                            <button onClick={() => { setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
+                            <button onClick={() => { setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay')); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
                           </div>
                           {mediaHealth?.missing ? <p className="text-xs text-amber-400">Some images exist nowhere (this browser or cloud). Notes and layouts are intact — re-insert those images to restore them.</p> : null}
                         </div>
@@ -2710,6 +2715,7 @@ export default function App() {
                     editorFlushRef={editorFlushRef}
                     onAsyncInsertion={handleAsyncInsertion}
                     onExportVault={handleExportVault}
+                    onImportZip={(file) => handleImportZip(file, { silent: true })}
                     isUploading={isUploading}
                     syncStatus={syncStatus}
                     setConfirmModal={setConfirmModal}
@@ -2918,6 +2924,7 @@ interface NoteEditorProps {
   onAsyncInsertion: (noteId: string, sectionId: string, base: string, start: number, end: number, insertion: string) => void;
   onThemeChange: (theme: ThemeId) => void;
   onExportVault: (note: Note, currentSectionIndex: number) => void;
+  onImportZip?: (file: File) => Promise<boolean>;
   isUploading: boolean;
   syncStatus: 'synced' | 'local' | 'syncing' | 'error';
   setConfirmModal: (val: { isOpen: boolean, title: string, message: string, onConfirm: () => void } | null) => void;
@@ -3154,8 +3161,9 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
     const container = renderRef.current;
     if (!container) return;
     const detach = attachVisualStatusHandlers(container);
+    const detachFallback = attachVisualLoadFallback(container);
     clearRecoveredVisualErrors(container);
-    return detach;
+    return () => { detach(); detachFallback(); };
   }, [mediaRevision, visualRevision]);
 
   useEffect(() => {
@@ -3236,7 +3244,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 const NoteEditor: React.FC<NoteEditorProps> = ({
   note, user, isEditing, setIsEditing, onSave, editorFlushRef, onAsyncInsertion, onThemeChange, onExportVault, isUploading, syncStatus,
   setConfirmModal, setPromptModal, initialSectionIndex = 0, initialScrollY = 0, initialSearchQuery = '', onSectionChange,
-  onKeepNote, onRenameNote, showToast
+  onKeepNote, onRenameNote, showToast, onImportZip
 }) => {
   const safeSections = Array.isArray(note.sections) && note.sections.length > 0
     ? note.sections
@@ -3500,6 +3508,22 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
 
   // Active Media Overlay (interactive click-to-adjust in preview)
   const [activeMediaOverlay, setActiveMediaOverlay] = useState<ActiveMediaTarget | null>(null);
+  // Opening the full-screen viewer dismisses the layout overlay so its
+  // high-z panel never blocks viewer controls.
+  useEffect(() => {
+    if (viewingVisualId) setActiveMediaOverlay(null);
+  }, [viewingVisualId]);
+  useEffect(() => {
+    if (!activeMediaOverlay || viewingVisualId) return;
+    const onClose = () => setActiveMediaOverlay(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setActiveMediaOverlay(null); };
+    window.addEventListener('pk-close-media-overlay', onClose);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pk-close-media-overlay', onClose);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [activeMediaOverlay, viewingVisualId]);
   const [isTargetingMedia, setIsTargetingMedia] = useState(false);
   useVisualRevision();
   const [activeEditorMedia, setActiveEditorMedia] = useState<{
@@ -4187,8 +4211,15 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
           : (zipEntry || visualFile);
         await insertVisualFileAtAnchor(anchor, target);
       } else if (runnableCode) {
-        const source = detectRunnableCodePaste(plain) ? plain : html;
-        const prepared = await prepareVisualBlob({ text: source, title: 'Interactive simulation' });
+        const fromPlain = detectRunnableCodePaste(plain);
+        const source = fromPlain ? plain : html;
+        const kind = fromPlain?.sourceKind || runnableCode.sourceKind;
+        const defaultTitle = kind === 'svg' ? 'SVG diagram'
+          : kind === 'css' ? 'CSS visual'
+          : kind === 'json' ? 'JSON data'
+          : kind === 'js' ? 'JavaScript simulation'
+          : 'Interactive simulation';
+        const prepared = await prepareVisualBlob({ text: source, title: defaultTitle });
         const id = await registerPreparedVisual(prepared, 'pasted-visual');
         if (!insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`)) {
           showToast?.('That section no longer exists, so the visual was not inserted. It is saved in your visuals vault.', 'error');
@@ -4525,11 +4556,15 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   };
 
   /** Register an uploaded/pasted file as a VS visual (or code block) at a captured anchor. */
+
   const insertVisualFileAtAnchor = async (
     anchor: { sectionId: string; base: string; start: number; end: number },
     file: File,
   ): Promise<boolean> => {
     if (await isZipBlob(file)) {
+      // Only manifest/Markdown study packs create a new note; plain simulation
+      // ZIPs pasted or dropped into the editor stay inline in the current note.
+      if (onImportZip && await looksLikeStudyPackZip(file) && await onImportZip(file)) return true;
       const prepared = await bundleVisualZip(file);
       const id = await registerPreparedVisual(prepared, file.name);
       return insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
@@ -4869,7 +4904,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       <AnimatePresence>
         {activeMediaOverlay && (
           <div
-            className="fixed inset-0 z-[10002] flex items-end sm:items-center justify-center p-4 pointer-events-none"
+            className="fixed inset-0 z-[200] flex items-end sm:items-center justify-center p-4 pointer-events-none"
           >
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
@@ -5767,6 +5802,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         markers.push(`![Dropped Image](${reference}) @@center:medium@@`);
                       } else if (isVisualDrop(file)) {
                         if (zipFlags[files.indexOf(file)] || /\.zip$/i.test(file.name || '')) {
+                          if (onImportZip && await looksLikeStudyPackZip(file) && await onImportZip(file)) return;
                           const prepared = await bundleVisualZip(file);
                           const id = await registerPreparedVisual(prepared, file.name);
                           markers.push(buildVisualMarker(id, 'center', 'large'));

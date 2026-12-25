@@ -93,15 +93,22 @@ const CHATTER_LINES = [
   /^\s*i hope this helps[.!]?\s*$/i,
   /^\s*let me know if (?:you|anything)[^\n]*[.!?]?\s*$/i,
   /^\s*note\s*:\s*use code with caution\.?\s*$/i,
+  /^\s*(?:sure|certainly|of course)[!,. ]\s*(?:here[^<\n]*|i[^<\n]*|below[^<\n]*)$/i,
+  /^\s*(?:below is|above is)\s+(?:the\s+|your\s+|a\s+)?(?:complete\s+|full\s+|updated\s+|corrected\s+)?(?:code|html|svg|javascript|css|json|simulation)[^<\n]*$/i,
 ];
 
 const isChatterLine = (line: string) => CHATTER_LINES.some(re => re.test(line));
 
 /** Remove known chat-UI contamination lines without touching code lines. */
 export function stripChatArtifacts(text: string): string {
-  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/);
-  const cleaned = lines.filter(line => !isChatterLine(line));
-  return (cleaned.length ? cleaned.join('\n') : text).replace(/\n{4,}/g, '\n\n\n');
+  const original = String(text || '').replace(/^\uFEFF/, '');
+  const lines = original.split(/\r?\n/);
+  const firstCode = lines.findIndex(line => line.trim() !== '' && !isChatterLine(line));
+  // Leading chat preamble is dropped wholesale; trailing chatter is removed
+  // line by line so legitimate code lines are never treated as prose.
+  const afterPreamble = firstCode >= 0 ? lines.slice(firstCode) : lines;
+  const cleaned = afterPreamble.filter(line => !isChatterLine(line));
+  return (cleaned.length ? cleaned.join('\n') : original).replace(/\n{4,}/g, '\n\n\n');
 }
 
 /** Extract a fenced code block even when chat prose precedes or follows it. */
@@ -194,7 +201,7 @@ function wrapBareInterpolations(line: string): string {
   if (assign && assign[2].includes('${')) {
     return `${assign[1]}\`${assign[2].trim()}\`${assign[3]}`;
   }
-  const call = line.match(/^(\s*(?!if\b|for\b|while\b|switch\b|catch\b|return\b|function\b|new\b|typeof\b|delete\b|void\b|await\b|else\b)[\w$.]+\s*\()(.+)(\)\s*;?\s*)$/);
+  const call = line.match(/^(\s*(?!if\b|for\b|while\b|switch\b|catch\b|return\b|function\b|new\b|typeof\b|delete\b|void\b|await\b|else\b)[\w$.]+\s*\()(.+?)(\)\s*;?\s*)$/);
   if (call) {
     const args = splitTopLevelArgs(call[2]);
     const fixed = args.map(arg => {
@@ -211,16 +218,59 @@ function wrapBareInterpolations(line: string): string {
   return line;
 }
 
+/** Split a code line on semicolons that are outside strings/comments/brackets. */
+function splitCodeStatements(line: string): string[] {
+  const out: string[] = [];
+  let quote = '';
+  let depth = 0;
+  let lineComment = false;
+  let blockComment = false;
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (lineComment) {
+      if (ch === '\n') lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      if (ch === '*' && next === '/') { blockComment = false; i++; }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '/' && next === '/') { lineComment = true; i++; continue; }
+    if (ch === '/' && next === '*') { blockComment = true; i++; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') { depth = Math.max(0, depth - 1); continue; }
+    if (ch === ';' && depth === 0) {
+      out.push(line.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < line.length) out.push(line.slice(start));
+  return out;
+}
+
 /** Conservative repair for chat-mangled template literals and bare colours. Always syntax-gated. */
 function repairTemplateLiterals(source: string): string {
   return source.split('\n').map(line => {
     const trimmed = line.trimStart();
     if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return line;
-    let out = wrapQuotedInterpolations(line);
-    out = wrapBareInterpolations(out);
-    // Chat copying sometimes drops the quotes around CSS hex colours.
-    out = out.replace(/(\s=\s*)#([0-9a-fA-F]{3,8})\b/g, "$1'#$2'");
-    return out;
+    const parts = splitCodeStatements(line);
+    // The leading statement keeps the original indentation; later statements
+    // on the same line are separated by a space (only ever whitespace).
+    return parts.map((part, i) => {
+      let piece = wrapQuotedInterpolations(part);
+      piece = wrapBareInterpolations(piece);
+      // Chat copying sometimes drops the quotes around CSS hex colours.
+      piece = piece.replace(/(\s*=\s*)#([0-9a-fA-F]{3,8})\b/g, "$1'#$2'");
+      return (i ? ' ' : '') + piece;
+    }).join('');
   }).join('\n');
 }
 
@@ -252,6 +302,8 @@ function repairScriptSource(source: string, syntaxCheck = true): { text: string;
       smartQuotes(best),
       repairTemplateLiterals(best),
     ].flatMap(first => [first, normalizePastedCode(first), repairTemplateLiterals(first), decodeCommonEntities(first), removeTrailingCommas(first)])
+     .flatMap(first => [first, repairTemplateLiterals(first)])
+
       .map(candidate => smartQuotes(candidate));
     for (const candidate of candidates) {
       if (candidate === best) continue;
@@ -284,7 +336,12 @@ export function inspectVisualScripts(html: string): VisualHygieneResult {
     return `${open}${cleaned}${close}`;
   });
   // Remove chat chatter outside tags too (preamble/postscript around a doc).
-  const withoutOuterChatter = cleanHtml.replace(/^[ \t]*(?:use code with caution\.?|here(?:'s| is) [^\n]*)\r?\n/i, '');
+  let withoutOuterChatter = cleanHtml;
+  for (let i = 0; i < 3; i++) {
+    const next = withoutOuterChatter.replace(/^[ \t]*(?:use code with caution\.?|(?:sure|certainly|of course)[!,. ]\s*(?:here|i|below)[^\n]*|(?:here(?:'s| is)|this is|below is)\s+[^\n]*)\r?\n/i, '');
+    if (next === withoutOuterChatter) break;
+    withoutOuterChatter = next;
+  }
   if (withoutOuterChatter !== cleanHtml) repaired = true;
   return { text: withoutOuterChatter, repaired, diagnostics };
 }
@@ -324,22 +381,26 @@ export function cleanVisualSource(source: string, classified?: ClassifiedVisual 
  */
 export function detectRunnableCodePaste(text: string): ClassifiedVisual | null {
   const raw = normalizePastedCode(text);
-  if (!raw || raw.length < 40) return null;
+  if (!raw) return null;
   const cleaned = stripChatArtifacts(extractCodeFence(raw)).trim();
   const classified = detectVisualFromText(cleaned);
   if (!classified.runnable) return null;
+  const effective = classified;
 
   // Prose with one HTML tag or a tiny snippet is not a visual.
-  if (classified.sourceKind === 'html') {
+  if (effective.sourceKind === 'html') {
     const strong = /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<script\b|<style\b|<canvas\b|<svg\b|<\/html\s*>/i.test(cleaned);
-    if (!strong || cleaned.length < 120) return null;
-    return classified;
+    if (!strong || cleaned.length < 100) return null;
+    return effective;
   }
-  if (classified.sourceKind === 'svg') {
-    return /<svg\b[\s\S]*<\/svg\s*>/i.test(cleaned) ? classified : null;
+  if (effective.sourceKind === 'svg') {
+    return /<svg\b[\s\S]*<\/svg\s*>/i.test(cleaned) ? effective : null;
   }
-  // JS / CSS / JSON pasted into the editor should be substantial enough
-  // that the user clearly intended a runnable visual, not an inline example.
+  // Valid JSON objects/arrays are unambiguously data visuals even when short;
+  // JS/CSS still need enough substance to avoid hijacking tiny prose snippets.
+  if (effective.sourceKind === 'json') {
+    try { JSON.parse(cleaned); return effective; } catch { /* fall through to the size guard */ }
+  }
   return cleaned.length >= 40 && /[\n;{}]/.test(cleaned) ? classified : null;
 }
 

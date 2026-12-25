@@ -19,6 +19,7 @@ import {
   type PreparedVisual, type VisualKind,
 } from './visualMarker';
 import { bundleVisualFolder } from './visualBundle';
+import JSZip from 'jszip';
 import type { Folder, Note } from '../supabase';
 
 export const PACK_MAX_ZIP_BYTES = 50 * 1024 * 1024;
@@ -84,6 +85,20 @@ const titleFromText = (body: string, fallback: string): string => {
   return (h1 || fallback).replace(/[-_]+/g, ' ').slice(0, 200);
 };
 
+/** True when a ZIP carries a pack manifest or Markdown/text note files,
+ * as opposed to a plain simulation bundle (HTML + CSS + JS) pasted into a note. */
+export async function looksLikeStudyPackZip(file: Blob | File): Promise<boolean> {
+  try {
+    const zip = await JSZip.loadAsync(file);
+    return Object.values(zip.files).some(e => {
+      if (e.dir) return false;
+      const name = normalizePackPath(e.name);
+      if (!name || isJunk(name)) return false;
+      return name === 'pack.json' || /\.(md|markdown|txt)$/i.test(name);
+    });
+  } catch { return false; }
+}
+
 export async function planPackImport(
   entries: PackEntryFile[],
   opts: {
@@ -146,29 +161,61 @@ export async function planPackImport(
     notePaths.sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
   }
 
-  // Detect multi-file simulation folders (visuals/<name>/index.html + siblings).
-  // They become ONE bundled visual instead of separate note embeds/code blocks.
-  const visualFolderEntry = new Map<string, string>();
+  // Detect simulation directories at ANY depth (visuals/<name>/..., or a plain
+  // ZIP whose root is <name>/index.html with js/, css/ and data siblings).
+  // Each directory containing an HTML entry becomes ONE bundled visual instead
+  // of separate note embeds/code blocks. Nested subdirectories of that entry's
+  // directory are bundled as its assets.
+  const htmlDirs = new Map<string, string>();
   for (const p of allPaths) {
-    if (!p.startsWith('visuals/') || !/\.html?$/i.test(p)) continue;
-    const parts = p.split('/');
-    if (parts.length < 3) continue;
-    const dir = parts.slice(0, 2).join('/');
-    const prev = visualFolderEntry.get(dir);
-    if (!prev || (/^index\.html?$/i.test(p) && !/^index\.html?$/i.test(prev))
-      || ((/^index\.html?$/i.test(p) === /^index\.html?$/i.test(prev)) && p.localeCompare(prev) < 0)) {
-      visualFolderEntry.set(dir, p);
+    if (!/\.html?$/i.test(p)) continue;
+    const dir = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+    const prev = htmlDirs.get(dir);
+    if (!prev || (/^index\.html?$/i.test(p.split('/').pop() || '') && !/^index\.html?$/i.test(prev.split('/').pop() || ''))
+      || ((/^index\.html?$/i.test(p.split('/').pop() || '') === /^index\.html?$/i.test(prev.split('/').pop() || '')) && p.localeCompare(prev) < 0)) {
+      htmlDirs.set(dir, p);
     }
   }
-  const isSiblingInVisualFolder = (p: string) => {
-    const dir = p.split('/').slice(0, 2).join('/');
-    return visualFolderEntry.has(dir) && visualFolderEntry.get(dir) !== p && p.startsWith(`${dir}/`);
+  const visualFolderEntry = new Map<string, string>();
+  for (const [dir, entry] of htmlDirs) {
+    // Do not claim an inner directory when its parent already owns an HTML entry.
+    const parent = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : null;
+    if (parent !== null && htmlDirs.has(parent)) continue;
+    // Manifest-declared standalone visuals stay standalone.
+    if (manifest?.visuals?.some(v => (normalizePackPath(v.file) || v.file) === entry)) continue;
+    visualFolderEntry.set(dir, entry);
+  }
+  // Canonical directory for a path: the nearest owning HTML ancestor (or root).
+  const ownerDirOf = (p: string): string => {
+    let dir = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+    while (dir) {
+      if (visualFolderEntry.has(dir)) return dir;
+      dir = dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '';
+    }
+    return '';
   };
+  const isSiblingInVisualFolder = (p: string) => {
+    const owner = ownerDirOf(p);
+    return !!owner && visualFolderEntry.get(owner) !== p && !consumedVisualRoots.has(p);
+  };
+  const consumedVisualRoots = new Set<string>();
+  // All files under a visual directory are accounted for by that bundle.
+  for (const entry of visualFolderEntry.values()) consumedVisualRoots.add(entry);
 
+  // Inferred pack visuals: explicit visuals/ files plus HTML entry files of
+  // bundled simulation directories anywhere in the archive (manifest wins).
+  const inferredVisualFiles = [
+    ...allPaths.filter(p => p.startsWith('visuals/')),
+    ...visualFolderEntry.values(),
+  ].filter((p, i, list) => list.findIndex(other => other === p) === i).sort(naturalCompare);
   const visualSpecs: PackManifestVisual[] = (manifest?.visuals?.length
     ? manifest.visuals.map(v => ({ ...v, file: normalizePackPath(v.file) || v.file }))
-    : allPaths.filter(p => p.startsWith('visuals/')).sort(naturalCompare).map(file => ({ file })))
-    .map(spec => ({ ...spec, file: visualFolderEntry.get(spec.file.split('/').slice(0, 2).join('/')) || spec.file }))
+    : inferredVisualFiles.map(file => ({ file })))
+    .map(spec => ({
+      ...spec,
+      file: (visualFolderEntry.has(spec.file) ? spec.file : visualFolderEntry.get(ownerDirOf(spec.file)))
+        || (visualFolderEntry.get(spec.file.split('/').slice(0, 2).join('/')) ?? spec.file),
+    }))
     .filter((spec, i, list) => list.findIndex(other => other.file === spec.file) === i);
 
   const codeSpecs: { file: string; language?: string; title?: string }[] = (manifest?.code?.length
@@ -223,8 +270,9 @@ export async function planPackImport(
     const entry = byPath.get(spec.file);
     if (!entry) { skipped.push({ path: spec.file, reason: 'Listed in pack.json but missing from the ZIP' }); continue; }
     consumed.add(spec.file);
-    const candidateDir = spec.file.split('/').slice(0, 2).join('/');
-    const folderDir = visualFolderEntry.has(candidateDir) ? candidateDir : null;
+    const folderDir = visualFolderEntry.get(spec.file)
+      ? spec.file.slice(0, spec.file.lastIndexOf('/'))
+      : (visualFolderEntry.has(ownerDirOf(spec.file)) ? ownerDirOf(spec.file) : null);
     const classified = folderDir ? null : classifyByName(spec.file, entry.blob.type);
     if (!folderDir && !classified) { skipped.push({ path: spec.file, reason: 'Unsupported visual type' }); continue; }
     try {
@@ -235,7 +283,10 @@ export async function planPackImport(
         // (after the note save succeeds).
         const prepared = folderDir
           ? await bundleVisualFolder(
-            allPaths.filter(p => p.startsWith(`${folderDir}/`)).map(p => ({ path: p.slice(folderDir.length + 1), blob: byPath.get(p)!.blob })),
+            allPaths.filter(p => ownerDirOf(p) === folderDir).map(p => ({
+              path: p.slice(folderDir.length + 1),
+              blob: byPath.get(p)!.blob,
+            })),
             spec.title,
           )
           : await prepareVisualBlob({ file: entry.blob, filename: spec.file, title: spec.title, kindHint: (spec.kind as VisualKind) || undefined });

@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getLocalVisualRecord, hydrateVisuals, type VisualRecord } from '../lib/visualsStore';
-import { repairVisualBlob } from '../lib/visualMarker';
+import { injectVisualBridge, repairVisualBlob } from '../lib/visualMarker';
 
 /**
  * Full-screen viewer for VS visuals: zoom (buttons / wheel / pinch),
@@ -35,10 +35,12 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   const [frameKey, setFrameKey] = useState(0);
   const [blobUrl, setBlobUrl] = useState('');
   const [frameState, setFrameState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [svgDiagnostic, setSvgDiagnostic] = useState<string | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const blobUrlRef = useRef('');
+  const recForceHtmlRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
   const pinchRef = useRef<number | null>(null);
@@ -54,6 +56,25 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
       const repaired = await repairVisualBlob(rec.blob, rec.mime).catch(() => null);
       if (repaired && !cancelled) rec = { ...rec, blob: repaired.blob, mime: repaired.mime, kind: repaired.kind, sourceKind: repaired.sourceKind };
       if (cancelled) return;
+      // SVG/code diagrams are parsed as strict XML in <img>. A record that
+      // passes DOMParser in jsdom-like environments can still be rejected by
+      // Blink's stricter SVG decoder (bad xmlns, unsupported entities). Open
+      // such diagrams in the same vetted sandboxed HTML frame that the preview
+      // self-heal uses, instead of showing an unexplained blank viewer.
+      if (rec.mime === 'image/svg+xml') {
+        try {
+          const source = await rec.blob.text();
+          const parsed = new DOMParser().parseFromString(source, 'image/svg+xml');
+          const root = parsed.documentElement;
+          const svgNs = 'http://www.w3.org/2000/svg';
+          if (!root || root.localName.toLowerCase() !== 'svg'
+            || parsed.getElementsByTagName('parsererror').length
+            || (root.namespaceURI && root.namespaceURI !== svgNs)) {
+            const html = injectVisualBridge(`<!doctype html><html><head><style>html,body{margin:0;background:#0c0c0e;display:flex;align-items:center;justify-content:center;min-height:100vh}svg{max-width:100%;max-height:100vh}</style></head><body>${source}</body></html>`);
+            rec = { ...rec, blob: new Blob([html], { type: 'text/html' }), mime: 'text/html', kind: 'simulation' };
+          }
+        } catch { /* keep the SVG record as-is */ }
+      }
       // Create the object URL in state (never during render): a URL minted in
       // useMemo can be revoked by an effect cleanup while the DOM still uses it.
       const url = URL.createObjectURL(rec.blob);
@@ -90,7 +111,16 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   useEffect(() => {
     if (!visualId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      // Escape while fullscreen belongs to the browser's fullscreen exit first;
+      // closing the viewer at the same time feels like a glitch and loses zoom.
+      if (e.key === 'Escape') {
+        if (document.fullscreenElement) {
+          e.preventDefault();
+          void document.exitFullscreen().catch(() => undefined);
+          return;
+        }
+        onClose();
+      }
       if (e.key === '+' || e.key === '=') setScale(s => Math.min(6, s * 1.2));
       if (e.key === '-') setScale(s => Math.max(0.25, s / 1.2));
       if (e.key === '0') { setScale(1); setOffset({ x: 0, y: 0 }); }
@@ -166,6 +196,17 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
       else await dialogRef.current?.requestFullscreen();
     } catch { /* fullscreen is an enhancement; ignore refusal */ }
   };
+
+  // Switching a broken SVG to the HTML-diagram fallback mints a new blob URL;
+  // revoke the previous one so we never leak object URLs while the viewer is up.
+  useEffect(() => {
+    if (!recForceHtmlRef.current || !record || record.mime !== 'text/html') return;
+    const url = URL.createObjectURL(record.blob);
+    blobUrlRef.current = url;
+    setBlobUrl(url);
+    recForceHtmlRef.current = false;
+    return () => { URL.revokeObjectURL(url); };
+  }, [record]);
 
   const isSimulation = record?.kind === 'simulation' || record?.mime === 'text/html';
   const kindLabel = record?.sourceKind === 'js' ? 'JavaScript simulation'
@@ -254,7 +295,20 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                         src={blobUrl}
                         alt={record.title}
                         draggable={false}
-                        onError={() => setFrameState('error')}
+                        onLoad={(e) => {
+                          const img = e.currentTarget;
+                          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                            setFrameState('ready');
+                            setSvgDiagnostic(null);
+                          } else {
+                            setFrameState('error');
+                            if (record.mime === 'image/svg+xml') setSvgDiagnostic('This SVG decoded to an empty image.');
+                          }
+                        }}
+                        onError={() => {
+                          setFrameState('error');
+                          if (record.mime === 'image/svg+xml') setSvgDiagnostic('This SVG could not be decoded as a standalone XML image.');
+                        }}
                         className="max-w-full max-h-full object-contain rounded-2xl border border-white/15 shadow-2xl pointer-events-none"
                         style={{ maxHeight: 'calc(100dvh - 160px)' }}
                       />
@@ -273,9 +327,20 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                     </div>
                   )}
                   {frameState === 'error' && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center p-6 pointer-events-none">
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center p-6 pointer-events-auto">
                       <p className="text-text font-semibold">This visual could not be displayed.</p>
-                      <p className="text-text/50 text-sm max-w-sm">The stored file may be damaged. Use the Source button above to inspect it, or re-insert the visual.</p>
+                      <p className="text-text/50 text-sm max-w-sm">{svgDiagnostic || 'The stored file may be damaged. Use the Source button above to inspect it, or re-insert the visual.'}</p>
+                      {svgDiagnostic && (
+                        <button type="button" className="mt-1 px-3 py-1.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-xs text-violet-200" onClick={() => {
+                          void record.blob.text().then(source => {
+                            const html = injectVisualBridge(`<!doctype html><html><head><style>html,body{margin:0;background:#0c0c0e;display:flex;align-items:center;justify-content:center;min-height:100vh}svg{max-width:100%;max-height:100vh}</style></head><body>${source}</body></html>`);
+                            recForceHtmlRef.current = true;
+                            setRecord({ ...record, blob: new Blob([html], { type: 'text/html' }), mime: 'text/html', kind: 'simulation' });
+                            setSvgDiagnostic(null);
+                            setFrameState('loading');
+                          }).catch(() => undefined);
+                        }}>Open as HTML diagram instead</button>
+                      )}
                     </div>
                   )}
                 </div>

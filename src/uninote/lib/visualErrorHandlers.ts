@@ -1,5 +1,46 @@
 import { repairVisualAsset } from './visualsStore';
 
+/** Self-heal a preview whose blob Visual ID cannot be resolved (e.g. a visual
+ *  still in the cloud outbox or a renamed ID). Looks up the blob by its exact
+ *  ID and mints a fresh URL in place instead of leaving a dead frame. */
+export function attachVisualLoadFallback(container: HTMLElement): () => void {
+  const attempted = new Set<string>();
+  const onLoad = (e: Event) => {
+    const el = e.target as HTMLIFrameElement | HTMLImageElement | null;
+    const wrapper = el?.closest?.('.visual-embed-wrapper');
+    if (!wrapper) return;
+    const src = el?.getAttribute('src') || '';
+    if (src && !/^blob:/i.test(src)) {
+      // A relative external asset inside a visual failed to load; surface a
+      // readable diagnostic instead of an unexplained blank simulation.
+      if (el?.tagName === 'IMG' || el?.tagName === 'SCRIPT') {
+        const note = document.createElement('div');
+        note.className = 'visual-runtime-hint';
+        note.textContent = `External asset "${src}" could not be loaded inside the sandbox.`;
+        wrapper.appendChild(note);
+      }
+      return;
+    }
+    if (src) return;
+    const id = (wrapper.getAttribute('data-visual-id') || '').toLowerCase();
+    if (!id || attempted.has(id)) return;
+    attempted.add(id);
+    void repairVisualAsset(id).then(result => {
+      if (!result?.url) return;
+      const target = wrapper.querySelector('img, iframe');
+      if (target && !(target.getAttribute('src') || '').trim()) target.setAttribute('src', result.url);
+      wrapper.classList.remove('visual-broken');
+    }).catch(() => undefined);
+  };
+  const onError = (e: Event) => onLoad(e);
+  container.addEventListener('load', onLoad, true);
+  container.addEventListener('error', onError, true);
+  return () => {
+    container.removeEventListener('load', onLoad, true);
+    container.removeEventListener('error', onError, true);
+  };
+}
+
 /**
  * Capture-phase load/error handling for previewed visual embeds.
  *

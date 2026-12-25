@@ -399,11 +399,14 @@ describe('E — Phase A2 multi-file folder bundling (41–48)', () => {
     expect(plan.skipped).toHaveLength(0);
   });
 
-  it('48 relative ES module import in bundled folder → honest error, no silent failure', async () => {
-    await expect(bundleVisualFolder([
+  it('48 relative ES module import in bundled folder → inlined as a data: module, no unresolved relative path', async () => {
+    const bundled = await bundleVisualFolder([
       { path: 'index.html', blob: blobOf('<html><body><script type="module">import {x} from "./lib.js";</script></body></html>') },
       { path: 'lib.js', blob: blobOf('export const x=1;') },
-    ])).rejects.toThrow(/ES module/);
+    ]);
+    const html = await bundled.blob.text();
+    expect(html).toContain('data:text/javascript;base64,');
+    expect(html).not.toMatch(/from\s*["']\.\/lib\.js["']/);
   });
 
   it('48b normalizeBundlePath + looksLikeVisualFolder guard', () => {

@@ -913,6 +913,21 @@ mark.search-match-active {
 /* Broken image/visual blob: replace the browser's raw alt-text with an
    actionable notice (the gear / Open Visual path still exposes source +
    download for visuals). */
+.visual-runtime-hint {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 25;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(69, 10, 10, 0.92);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+  font-size: 11px;
+  line-height: 1.4;
+  pointer-events: none;
+}
 .media-embed-wrapper.visual-broken > img { display: none; }
 .media-embed-wrapper.visual-broken::before {
   content: 'This image or visual could not be displayed — use the gear icon for options or re-insert it';
