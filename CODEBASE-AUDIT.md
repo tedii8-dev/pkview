@@ -51,12 +51,14 @@ suite passes (card 557×260 px, iframe 555×220 px, gear `<path d>` 565 chars, w
 **Current risks**
 1. **No section-size or note-size limit.** A single pasted 20 MB text file (or a 5 MB table)
    creates a synchronous `marked.parse` + DOMPurify + KaTeX pass on the main thread, freezing
-   phones. *Mitigation now:* none. *Action:* soft cap per section (e.g. 2 MB) with a clear
-   error, and virtualize/chunk preview rendering for very long sections.
-2. **15 s cloud commit timeout (`supabase.ts:414`).** Slow mobile uplinks with a 175 KB+ note
-   can hit `withTimeout` while the local mirror has already committed; the outbox keeps the
-   write and `Retry cloud sync` replays it, so data is safe but the user sees "syncing…"
-   longer. *Action:* raise timeout for note commits to 30 s or split large sections.
+   phones. *Mitigation now:* plain-text paste into a section is capped at 2 MB with a clear
+   toast error (`App.tsx` paste handler); runnable code visuals (>40 chars) go through the
+   visual vault instead. *Remaining action:* virtualize/chunk preview rendering for very long
+   sections.
+2. **Cloud commit timeout (`supabase.ts`).** Slow mobile uplinks with a 175 KB+ note used to
+   hit the 15 s `withTimeout` while the local mirror had already committed. *Mitigation now:*
+   note commits allow 30 s; the outbox still keeps the write and `Retry cloud sync` replays
+   it, so data stays safe on longer failures.
 3. **O(n²) full-string serialization on every autosave.** `flushPendingContent` does
    `JSON.stringify(sectionsRef.current)` (`App.tsx:3257`) and `onSave` does it again for the
    signature (`App.tsx:3238-3244`). For a 1 MB note typed continuously, 300 ms debounce keeps
@@ -197,7 +199,8 @@ suite passes (card 557×260 px, iframe 555×220 px, gear `<path d>` 565 chars, w
 
 **Future issues**
 - No background sync (`ServiceWorkerRegistration.sync`) — pending outbox drains only when the
-  tab is open and `Retry cloud sync` is pressed or a note save triggers `prepare`.
+  tab is open; since the `online` listener now triggers `retryPendingWrites` and
+  `retryAccountSync`, reconnecting in an open tab clears staged writes automatically.
 - Supabase auth refresh tokens expire after inactivity; long offline periods require online
   re-authentication.
 
@@ -282,14 +285,14 @@ suite passes (card 557×260 px, iframe 555×220 px, gear `<path d>` 565 chars, w
   (`supabase.ts:650-663`, `App.tsx:370-373,1945-1954`).
 
 **Current risks**
-1. **No automatic retry of staged blob uploads when connectivity returns** — requires
-   `Retry cloud sync` in the user drawer (`App.tsx:1956`). *Action:* listen for `online` event
-   and drain `retryMediaUploads`.
+1. **Automatic retry of staged blob uploads on reconnect — implemented.** An `online` event
+   listener in `App.tsx` calls `retryPendingWrites()` and `retryAccountSync(uid)`, draining
+   local blobs and cloud outbox entries without requiring `Retry cloud sync`.
 2. **`checkMediaHealth` runs sequentially over all media IDs** (`for (const id of ids)` at
    `supabase.ts:656`), each doing a cloud query when not local; on a 50-image note offline
    this is slow. *Action:* bounded parallel batch query on `media` table.
-3. **Cloud warning text says "image(s)" even when a visual is missing** (`App.tsx:372`);
-   update copy to "images/visuals".
+3. **Cloud warning text — fixed** to "image(s) or visual(s)" so missing simulations are
+   described accurately.
 4. **Receipt key is `localStorage`-mirrored (≤16 KB).** After hundreds of blobs, the receipts
    map exceeds 16 KB and is no longer mirrored to `localStorage`, but remains in IndexedDB
    (`localPersistence.ts:9-11,60-63`) — safe, just invisible to legacy direct readers.
