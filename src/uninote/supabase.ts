@@ -1,0 +1,674 @@
+/**
+ * Pk-Note cloud backend — Supabase (Postgres + Auth + private Storage).
+ *
+ * Implements the same exported surface that the legacy cloud adapter provided so the
+ * editor, preview and local vault need no changes. Row Level Security scopes
+ * every table and every `vault-media` object to `auth.uid()`; the client only
+ * holds the public publishable key.
+ *
+ * Both image (`media_*`) and visual (`visual_*`) blobs are backed up in the
+ * private `vault-media` bucket under `<uid>/<id>` with a `public.media` index
+ * row, and hydrated back into their respective local IndexedDB vaults.
+ */
+import type { User as SupabaseAuthUser } from '@supabase/supabase-js';
+import { getSupabase, isSupabaseConfigured } from './lib/supabaseClient';
+import { createAccountSync } from './lib/accountSync';
+import { createWriteQueue, mergeVersions, timestampMs, version } from './lib/cloudSync';
+import { readLocalValue, writeLocalValue } from './lib/localPersistence';
+import { setCloudWarning } from './lib/cloudStatus';
+import { getMediaReferences, promoteMediaContent } from './lib/mediaPromotion';
+import { getVisualReferences, isVisualId, type VisualKind, type VisualSourceKind } from './lib/visualMarker';
+import { canMoveFolder, collectFolderIds } from './lib/folderGraph';
+import {
+  getLocalMediaBlob, registerLocalBlob, sanitizeContentImages, blobToDataUrl,
+  dataUrlToBlob, setCloudMediaFetcher,
+} from './utils/mediaStore';
+import { getLocalVisualRecord, setCloudVisualFetcher } from './lib/visualsStore';
+import { loadGuestFolders, saveGuestFolders, loadGuestNotes, saveGuestNotes } from './demoData';
+
+export interface AuthUser {
+  uid: string;
+  email?: string;
+  displayName?: string | null;
+  photoURL?: string | null;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
+  parentId: string | null;
+  level: number;
+  createdAt: any;
+  updatedAt?: any;
+  deletedAt?: number;
+}
+
+export interface NoteSection { id: string; title: string; content: string }
+export interface Note {
+  id: string; folderId: string; title: string; sections: NoteSection[];
+  createdAt: any; updatedAt?: any; deletedAt?: number; isLocalOnly?: boolean; isImported?: boolean;
+}
+
+export const getTimestampMs = timestampMs;
+
+let currentUser: AuthUser | null = null;
+
+const toAuthUser = (user: SupabaseAuthUser | null | undefined): AuthUser | null => {
+  if (!user?.id) return null;
+  const meta = (user.user_metadata || {}) as Record<string, any>;
+  return {
+    uid: user.id,
+    email: user.email || (user as any).email,
+    displayName: meta.full_name || meta.display_name || meta.name || (user.email ? user.email.split('@')[0] : 'Pk-Note User'),
+    photoURL: meta.avatar_url || meta.picture || null,
+  };
+};
+
+export const getCurrentUser = (): AuthUser | null => currentUser;
+export const getSupabaseAuth = () => ({ get currentUser() { return currentUser; } });
+
+export const withTimeout = <T>(promise: Promise<T>, ms: number = 15000, label: string = 'Operation'): Promise<T> => {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    promise
+      .then(res => { clearTimeout(timer); resolve(res); })
+      .catch(err => { clearTimeout(timer); reject(err); });
+  });
+};
+
+function check(error: { message?: string } | null, label: string): void {
+  if (error) throw new Error(`${label}: ${error.message || 'request failed'}`);
+}
+
+export const observeAuth = (
+  callback: (user: AuthUser | null) => void,
+  error: (error: Error) => void,
+): (() => void) => {
+  if (!isSupabaseConfigured) {
+    const next = null;
+    currentUser = next;
+    callback(next);
+    return () => undefined;
+  }
+  let disposed = false;
+  let authEvents = 0;
+  const apply = (user: AuthUser | null, fromEvent = false) => {
+    if (disposed) return;
+    if (fromEvent) authEvents++;
+    currentUser = user;
+    callback(user);
+  };
+  const { data } = getSupabase().auth.onAuthStateChange((_event, session) => {
+    apply(toAuthUser(session?.user), true);
+  });
+  // getSession resolves from the persisted session and also completes URL
+  // token detection (email confirmation / PKCE) on first load. Ignore a slow
+  // initial resolution if a newer auth event already established the user:
+  // otherwise a stale session can flash the previous account's avatar/data.
+  const eventsBeforeSession = authEvents;
+  void getSupabase().auth.getSession().then(({ data: result }) => {
+    if (authEvents === eventsBeforeSession) apply(toAuthUser(result.session?.user));
+  }).catch(err => { if (!disposed) error(err instanceof Error ? err : new Error(String(err))); });
+  return () => { disposed = true; data.subscription.unsubscribe(); };
+};
+
+export const signInWithEmail = async (email: string, password: string): Promise<AuthUser | null> => {
+  const { data, error: err } = await getSupabase().auth.signInWithPassword({ email: email.trim(), password });
+  check(err, 'Sign in');
+  const user = toAuthUser(data.user);
+  currentUser = user;
+  return user;
+};
+
+export const signUpWithEmail = async (email: string, password: string): Promise<AuthUser | null> => {
+  const cleanEmail = email.trim();
+  const { data, error: err } = await getSupabase().auth.signUp({
+    email: cleanEmail,
+    password,
+    options: { data: { full_name: cleanEmail.split('@')[0] } },
+  });
+  check(err, 'Create account');
+  // With email confirmation enabled, signUp returns a user but no session.
+  const user = toAuthUser(data.user);
+  if (data.session) {
+    currentUser = user;
+    return user;
+  }
+  return null;
+};
+
+export const logout = async (): Promise<void> => {
+  const { error: err } = await getSupabase().auth.signOut();
+  check(err, 'Sign out');
+  currentUser = null;
+};
+
+/** Finishes session recovery on redirect; the auth observer owns UI transitions. */
+export const completeRedirectSignIn = async (): Promise<{ user: AuthUser | null; error: string | null }> => {
+  try {
+    if (!isSupabaseConfigured) return { user: null, error: null };
+    const { data } = await getSupabase().auth.getSession();
+    const user = toAuthUser(data.session?.user);
+    currentUser = user;
+    return { user, error: null };
+  } catch (err: any) {
+    return { user: null, error: err?.message ? `Sign-in could not be completed: ${err.message}` : null };
+  }
+};
+
+/** No user profile table exists in Supabase; identity lives in auth.users. */
+export const registerUserDoc = async (..._args: any[]): Promise<boolean> => true;
+
+/* -------------------------- Row conversion -------------------------- */
+
+type FolderRow = {
+  id: string; user_id: string; name: string; parent_id: string | null; level: number;
+  created_at: number | string; updated_at: number | string; deleted_at: number | null;
+};
+type NoteRow = {
+  id: string; user_id: string; folder_id: string; title: string; sections: NoteSection[];
+  created_at: number | string; updated_at: number | string; deleted_at: number | null;
+};
+type MediaRow = {
+  user_id: string; id: string; filename: string | null; mime: string; size: number;
+  storage_path: string; updated_at: number;
+  kind?: string | null; source_kind?: string | null; title?: string | null;
+};
+
+const num = (value: any): number => {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+};
+
+const folderFromRow = (row: FolderRow): Folder => ({
+  id: row.id,
+  name: row.name,
+  parentId: row.parent_id || null,
+  level: num(row.level),
+  createdAt: num(row.created_at),
+  updatedAt: num(row.updated_at),
+  ...(row.deleted_at != null ? { deletedAt: num(row.deleted_at) } : {}),
+});
+
+const folderToRow = (uid: string, folder: Folder) => ({
+  id: folder.id,
+  user_id: uid,
+  name: (folder.name.trim() || 'Untitled Folder').slice(0, 200),
+  parent_id: folder.parentId || null,
+  level: folder.level || 1,
+  created_at: num(folder.createdAt),
+  updated_at: num(folder.updatedAt || folder.createdAt),
+  deleted_at: folder.deletedAt != null ? num(folder.deletedAt) : null,
+});
+
+const noteFromRow = (row: NoteRow): Note => ({
+  id: row.id,
+  folderId: row.folder_id || 'general',
+  title: row.title || 'Untitled Note',
+  sections: Array.isArray(row.sections) && row.sections.length ? row.sections : [{ id: 's1', title: 'Introduction', content: '' }],
+  createdAt: num(row.created_at),
+  updatedAt: num(row.updated_at),
+  ...(row.deleted_at != null ? { deletedAt: num(row.deleted_at) } : {}),
+});
+
+const noteToRow = (uid: string, note: Note) => ({
+  id: note.id,
+  user_id: uid,
+  folder_id: note.folderId || 'general',
+  title: (note.title || 'Untitled Note').slice(0, 300),
+  sections: note.sections || [],
+  created_at: num(note.createdAt),
+  updated_at: num(note.updatedAt || note.createdAt),
+  deleted_at: note.deletedAt != null ? num(note.deletedAt) : null,
+});
+
+/* --------------------- Shared in-flight read dedupe --------------------- */
+
+const inFlightReads = new Map<string, Promise<unknown>>();
+function dedupeRead<T>(key: string, read: () => Promise<T>): Promise<T> {
+  const existing = inFlightReads.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const promise = read().finally(() => { if (inFlightReads.get(key) === promise) inFlightReads.delete(key); });
+  inFlightReads.set(key, promise as Promise<unknown>);
+  return promise;
+}
+
+function assertOwner(uid: string) {
+  if (!currentUser || currentUser.uid !== uid) throw new Error('Account changed. Cloud operation paused; local data retained.');
+}
+
+type Kind = 'notes' | 'folders';
+type Item = Note | Folder;
+
+/* ---------------------- Account sync + outbox ---------------------- */
+
+const accountSync = createAccountSync({
+  read: readLocalValue,
+  write: writeLocalValue,
+  assertOwner,
+  warn: setCloudWarning,
+  async prepare(uid, kind, data) {
+    if (kind === 'notes' && !data.deletedAt) {
+      // Sanitize inline data URLs into durable local blobs BEFORE committing
+      // the note, but never await large cloud blob uploads inside the note
+      // write lane: a 40 MB photo would time out the 15 s note commit even
+      // though the upload queue eventually succeeds. Blobs are staged in the
+      // media outbox and drained concurrently by retryAccountSync.
+      data.sections = await Promise.all((data as Note).sections.map(async section => ({
+        ...section,
+        content: await sanitizeContentImages(section.content),
+      })));
+      const ids = [...new Set((data as Note).sections.flatMap(section =>
+        [...getMediaReferences(section.content), ...getVisualReferences(section.content)]))];
+      for (const id of ids) {
+        try {
+          const task = isVisualId(id) ? uploadVaultVisual(uid, id) : uploadVaultImage(uid, id);
+          void task.catch(() => {
+            if (currentUser?.uid === uid) {
+              setCloudWarning('Some images or visuals are still uploading. Local copies are safe; use Retry cloud sync when connected.');
+            }
+          });
+        } catch { /* stays staged for retry */ }
+      }
+    }
+    return data;
+  },
+  async commit(uid, kind, data) {
+    assertOwner(uid);
+    const table = kind;
+    const sb = getSupabase();
+    const { data: remoteRow, error: readErr } = await sb
+      .from(table).select('*').eq('id', data.id).eq('user_id', uid).maybeSingle();
+    check(readErr, `Read ${kind}`);
+    const remote = remoteRow ? (kind === 'notes' ? noteFromRow(remoteRow as NoteRow) : folderFromRow(remoteRow as FolderRow)) : null;
+    // Conflict rule matches the former Firestore transaction: tombstones and
+    // newer cloud versions are never overwritten by stale local edits.
+    if (remote && (remote.deletedAt || version(remote) > version(data))) return remote;
+    const row = kind === 'notes' ? noteToRow(uid, data as Note) : folderToRow(uid, data as Folder);
+    if (kind === 'notes') {
+      const { data: savedRow, error: writeErr } = await sb.from('notes').upsert(row as ReturnType<typeof noteToRow>, { onConflict: 'id' }).select('*').single();
+      check(writeErr, 'Save notes');
+      return noteFromRow(savedRow as NoteRow);
+    }
+    const { data: savedRow, error: writeErr } = await sb.from('folders').upsert(row as ReturnType<typeof folderToRow>, { onConflict: 'id' }).select('*').single();
+    check(writeErr, 'Save folders');
+    return folderFromRow(savedRow as FolderRow);
+  },
+  cache(uid, kind, data) {
+    if (kind === 'notes') saveGuestNotes(mergeVersions(loadGuestNotes(uid), [data as Note]), uid);
+    else saveGuestFolders(mergeVersions(loadGuestFolders(uid), [data as Folder]), uid);
+  },
+});
+const stageWrite = accountSync.stage;
+const commitStaged = accountSync.commit;
+const mergeWithOutbox = accountSync.merge;
+
+/** Promote both image and visual ID references without rewriting note content. */
+export async function promoteVaultContent(content: string, upload: (id: string) => Promise<string>): Promise<string> {
+  const ids = [...new Set([...getMediaReferences(content), ...getVisualReferences(content)])];
+  for (const id of ids) await upload(id);
+  return content;
+}
+
+/* -------------------------- Folder operations -------------------------- */
+
+export const getAllFolders = (userId: string): Promise<Folder[]> => dedupeRead(`folders:${userId}`, async (): Promise<Folder[]> => {
+  try {
+    assertOwner(userId);
+    const { data: rows, error } = await withTimeout(
+      Promise.resolve(getSupabase().from('folders').select('*').eq('user_id', userId)), 15000, 'getAllFolders');
+    check(error, 'Load folders');
+    const cloud = (rows || []).map(row => folderFromRow(row as FolderRow));
+    const merged = mergeWithOutbox(userId, 'folders', loadGuestFolders(userId), cloud);
+    saveGuestFolders(merged, userId);
+    return merged;
+  } catch {
+    // Only the active account may read its local cache. Never leak a previous
+    // user's cached folders after sign-out or an account switch.
+    if (currentUser?.uid !== userId) return [];
+    setCloudWarning('Could not refresh cloud folders. Showing the local account cache; Retry cloud sync when connected.');
+    return loadGuestFolders(userId);
+  }
+});
+
+export const createFolder = async (userId: string, name: string, parentId: string | null, level: number): Promise<Folder> =>
+  saveFolderDirect(userId, { id: `folder_${crypto.randomUUID()}`, name, parentId, level, createdAt: Date.now() });
+
+export const renameFolder = async (userId: string, folderId: string, newName: string): Promise<void> => {
+  const folder = loadGuestFolders(userId).find(item => item.id === folderId);
+  if (!folder) throw new Error('Folder not found');
+  await saveFolderDirect(userId, { ...folder, name: newName });
+};
+
+export const moveFolder = async (userId: string, folderId: string, newParentId: string | null, newLevel: number): Promise<void> => {
+  const folders = loadGuestFolders(userId);
+  if (!canMoveFolder(folders, folderId, newParentId)) throw new Error('Invalid folder move: cycle or missing parent');
+  await saveFolderDirect(userId, { ...folders.find(item => item.id === folderId)!, parentId: newParentId, level: newLevel });
+};
+
+export const deleteFolderRecursive = async (userId: string, folderId: string): Promise<void> => {
+  assertOwner(userId);
+  const sb = getSupabase();
+  const [folderRes, noteRes] = await withTimeout((async () => Promise.all([
+    await sb.from('folders').select('*').eq('user_id', userId),
+    await sb.from('notes').select('*').eq('user_id', userId),
+  ] as const))(), 15000, 'Read folder subtree');
+  check(folderRes.error, 'Read folders'); check(noteRes.error, 'Read notes');
+  const cloudFolders = (folderRes.data || []).map(row => folderFromRow(row as FolderRow));
+  const cloudNotes = (noteRes.data || []).map(row => noteFromRow(row as NoteRow));
+  const folders = mergeWithOutbox(userId, 'folders', loadGuestFolders(userId), cloudFolders);
+  const notes = mergeWithOutbox(userId, 'notes', loadGuestNotes(userId), cloudNotes);
+  const tree = new Map(cloudFolders.map(folder => [folder.id, folder]));
+  loadGuestFolders(userId).forEach(folder => tree.set(folder.id, folder));
+  const ids = collectFolderIds([...tree.values()], folderId);
+  const now = Date.now();
+  const deletions: { kind: Kind; data: Item }[] = [
+    ...notes.filter(note => ids.has(note.folderId)).map(note => ({ kind: 'notes' as const, data: { ...note, updatedAt: Math.max(now, version(note) + 1), deletedAt: now } })),
+    ...folders.filter(folder => ids.has(folder.id)).map(folder => ({ kind: 'folders' as const, data: { ...folder, updatedAt: Math.max(now, version(folder) + 1), deletedAt: now } })),
+  ];
+  for (const entry of deletions) stageWrite(userId, entry.kind, entry.data);
+  saveGuestNotes(loadGuestNotes(userId).filter(note => !ids.has(note.folderId)), userId);
+  saveGuestFolders(loadGuestFolders(userId).filter(folder => !ids.has(folder.id)), userId);
+  await withTimeout(Promise.all(deletions.map(entry => commitStaged(userId, entry.kind, entry.data))), 15000, 'Delete folder subtree');
+};
+
+/* --------------------------- Note operations --------------------------- */
+
+export const getAllNotes = (userId: string): Promise<Note[]> => dedupeRead(`notes:${userId}`, async (): Promise<Note[]> => {
+  try {
+    assertOwner(userId);
+    const { data: rows, error } = await withTimeout(
+      Promise.resolve(getSupabase().from('notes').select('*').eq('user_id', userId)), 15000, 'getAllNotes');
+    check(error, 'Load notes');
+    const cloud = (rows || []).map(row => noteFromRow(row as NoteRow));
+    const merged = mergeWithOutbox(userId, 'notes', loadGuestNotes(userId), cloud);
+    saveGuestNotes(merged, userId);
+    return merged;
+  } catch {
+    // Only the active account may read its local cache. Never leak a previous
+    // user's cached notes after sign-out or an account switch.
+    if (currentUser?.uid !== userId) return [];
+    setCloudWarning('Could not refresh cloud notes. Showing the local account cache; Retry cloud sync when connected.');
+    return loadGuestNotes(userId);
+  }
+});
+
+export const getNotes = async (userId: string, folderId: string): Promise<Note[]> => {
+  const { data: rows, error } = await getSupabase().from('notes')
+    .select('*').eq('user_id', userId).eq('folder_id', folderId);
+  check(error, 'Load folder notes');
+  return (rows || []).map(row => noteFromRow(row as NoteRow))
+    .sort((a, b) => getTimestampMs(a.createdAt) - getTimestampMs(b.createdAt));
+};
+
+export const createNote = async (userId: string, folderId: string, title: string, sections?: NoteSection[]): Promise<Note> =>
+  saveNoteDirect(userId, { id: `note_${crypto.randomUUID()}`, folderId: folderId || 'general', title, sections: sections?.length ? sections : [{ id: 's1', title: 'Introduction', content: '' }], createdAt: Date.now() });
+
+export const saveNoteDirect = async (userId: string, note: Note): Promise<Note> => {
+  assertOwner(userId);
+  const current = loadGuestNotes(userId);
+  const targetVersion = Math.max(Date.now(), version(note) + 1, (version(current.find(n => n.id === note.id) || note)) + 1);
+  const data: Note = { ...note, title: (note.title || 'Untitled Note').slice(0, 300), updatedAt: targetVersion, isLocalOnly: false, isImported: false };
+  stageWrite(userId, 'notes', data);
+  saveGuestNotes([data, ...current.filter(n => n.id !== note.id)], userId);
+  // Large notes (images + code + Markdown) can take longer than 15 s on slow
+  // mobile uplinks; the local mirror + outbox are already committed, so a longer
+  // cloud wait simply avoids a false timeout warning while upload continues.
+  return withTimeout(commitStaged(userId, 'notes', data) as Promise<Note>, 30000, 'saveNoteDirect');
+};
+
+export const saveFolderDirect = async (userId: string, folder: Folder): Promise<Folder> => {
+  assertOwner(userId);
+  const current = loadGuestFolders(userId);
+  const data: Folder = { ...folder, name: (folder.name.trim() || 'Untitled Folder').slice(0, 200), parentId: folder.parentId || null, updatedAt: Math.max(Date.now(), version(folder), version(current.find(f => f.id === folder.id) || folder) + 1) };
+  stageWrite(userId, 'folders', data);
+  saveGuestFolders([...current.filter(f => f.id !== folder.id), data], userId);
+  return withTimeout(commitStaged(userId, 'folders', data) as Promise<Folder>, 15000, 'saveFolderDirect');
+};
+
+/** Clear the tombstone explicitly (PostgREST `is:null`) before replaying the note. */
+export const restoreDeletedNote = async (userId: string, note: Note): Promise<Note> => {
+  assertOwner(userId);
+  const { error } = await getSupabase().from('notes')
+    .update({ deleted_at: null }).eq('id', note.id).eq('user_id', userId);
+  check(error, 'Restore note');
+  const clean: Note = { ...note, updatedAt: Date.now(), isLocalOnly: false, isImported: false };
+  delete (clean as any).deletedAt;
+  return saveNoteDirect(userId, clean);
+};
+
+export const updateNote = async (userId: string, noteId: string, data: Partial<Note>): Promise<void> => {
+  const note = loadGuestNotes(userId).find(n => n.id === noteId);
+  if (!note) throw new Error('Note not found in account cache');
+  await saveNoteDirect(userId, { ...note, ...data });
+};
+
+export const deleteNote = async (userId: string, noteId: string): Promise<void> => {
+  assertOwner(userId);
+  const current = loadGuestNotes(userId);
+  const note = current.find(n => n.id === noteId);
+  const tombstone: Note = { ...(note || { id: noteId, title: 'Deleted note', folderId: 'general', sections: [], createdAt: Date.now() }), updatedAt: Math.max(Date.now(), version(note || { id: noteId }) + 1), deletedAt: Date.now() };
+  stageWrite(userId, 'notes', tombstone);
+  saveGuestNotes(current.filter(n => n.id !== noteId), userId);
+  await withTimeout(commitStaged(userId, 'notes', tombstone), 15000, 'deleteNote');
+};
+
+export const getNote = async (userId: string, noteId: string): Promise<Note | null> =>
+  (await getAllNotes(userId)).find(note => note.id === noteId) || null;
+
+/** Supabase Realtime with an automatic polling fallback for restricted networks. */
+function subscribeTable(
+  uid: string, table: 'folders' | 'notes', load: () => Promise<void>, callback: () => void,
+): () => void {
+  let alive = true;
+  let busy = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const refresh = () => {
+    if (!alive || busy || typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    busy = true;
+    void load().then(() => { if (alive) callback(); }).catch(() => undefined)
+      .finally(() => { busy = false; });
+  };
+  const startPolling = () => { if (alive && !timer) timer = setInterval(refresh, 20000); };
+  const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
+  let channel: any = null;
+  try {
+    channel = getSupabase().channel(`pk-${uid}-${table}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table, filter: `user_id=eq.${uid}` }, refresh)
+      .subscribe((status: string) => {
+        if (status === 'SUBSCRIBED') stopPolling();
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') startPolling();
+      });
+  } catch { /* Realtime unavailable: polling below covers updates. */ }
+  startPolling();
+  if (typeof window !== 'undefined') window.addEventListener('focus', refresh);
+  return () => {
+    alive = false;
+    stopPolling();
+    if (channel) { try { void getSupabase().removeChannel(channel); } catch { /* noop */ } }
+    if (typeof window !== 'undefined') window.removeEventListener('focus', refresh);
+  };
+}
+
+export const subscribeFolders = (userId: string, callback: (folders: Folder[]) => void): (() => void) =>
+  subscribeTable(userId, 'folders', async () => { await getAllFolders(userId); }, () => callback(loadGuestFolders(userId)));
+
+export const subscribeNotes = (userId: string, callback: (notes: Note[]) => void): (() => void) =>
+  subscribeTable(userId, 'notes', async () => { await getAllNotes(userId); }, () => callback(loadGuestNotes(userId)));
+
+/* ------------------- Private Storage + media index ------------------- */
+
+export const VAULT_BUCKET = 'vault-media';
+// The private bucket allows 50 MB per object; leave headroom for request
+// overhead while keeping one consistent client-side ceiling.
+const MAX_UPLOAD_BYTES = 45 * 1024 * 1024;
+const enqueueBlobUpload = createWriteQueue();
+const mediaReceiptsKey = (uid: string) => `uninote_media_receipts_${uid}`;
+const mediaOutboxKey = (uid: string) => `uninote_media_outbox_${uid}`;
+const readMediaMap = (key: string): Record<string, string> => { try { return JSON.parse(readLocalValue(key) || '{}'); } catch { return {}; } };
+const readMediaOutbox = (uid: string): string[] => { try { const v = JSON.parse(readLocalValue(mediaOutboxKey(uid)) || '[]'); return Array.isArray(v) ? v.filter(x => typeof x === 'string') : []; } catch { return []; } };
+const stageMedia = (uid: string, id: string) => { const box = readMediaOutbox(uid); if (!box.includes(id)) writeLocalValue(mediaOutboxKey(uid), JSON.stringify([...box, id])); };
+const settleMedia = (uid: string, id: string) => writeLocalValue(mediaOutboxKey(uid), JSON.stringify(readMediaOutbox(uid).filter(x => x !== id)));
+export const pendingMediaUploads = (uid: string): string[] => readMediaOutbox(uid);
+
+export interface CloudBlobMeta {
+  blob: Blob;
+  mime: string;
+  filename?: string;
+  kind?: VisualKind | null;
+  sourceKind?: VisualSourceKind | null;
+  title?: string | null;
+}
+
+const readLocalVaultBlob = async (id: string): Promise<CloudBlobMeta | null> => {
+  if (isVisualId(id)) {
+    const rec = await getLocalVisualRecord(id);
+    return rec ? { blob: rec.blob, mime: rec.mime, filename: rec.filename, kind: rec.kind, sourceKind: rec.sourceKind, title: rec.title } : null;
+  }
+  const blob = await getLocalMediaBlob(id);
+  return blob ? { blob, mime: blob.type || 'image/png' } : null;
+};
+
+/** Upload one local image/visual blob to Supabase Storage + media index (idempotent). */
+export async function uploadVaultBlob(uid: string, id: string, meta?: Partial<CloudBlobMeta>): Promise<string> {
+  const receipt = readMediaMap(mediaReceiptsKey(uid))[id];
+  if (receipt) return id;
+  return enqueueBlobUpload(`${uid}/${id}`, async () => {
+    assertOwner(uid);
+    if (readMediaMap(mediaReceiptsKey(uid))[id]) return id;
+    stageMedia(uid, id);
+    const local = await readLocalVaultBlob(id);
+    if (!local && !meta?.blob) {
+      // Blob lives on another device only; keep staged for retry, never block the note.
+      console.warn('Vault blob not present in this browser; cloud backup stays staged:', id);
+      return id;
+    }
+    const blob = meta?.blob || local!.blob;
+    if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Blob exceeds the 45 MB cloud upload limit');
+    const mime = (meta?.mime || local?.mime || blob.type || 'application/octet-stream').toLowerCase();
+    const storagePath = `${uid}/${id}`;
+    const sb = getSupabase();
+    const { error: uploadErr } = await sb.storage.from(VAULT_BUCKET).upload(storagePath, blob, {
+      upsert: true,
+      contentType: mime,
+      cacheControl: '3600',
+    });
+    check(uploadErr, 'Upload vault blob');
+    const row: MediaRow = {
+      user_id: uid,
+      id,
+      filename: meta?.filename || local?.filename || '',
+      mime,
+      size: blob.size,
+      storage_path: storagePath,
+      updated_at: Date.now(),
+      kind: meta?.kind ?? local?.kind ?? (isVisualId(id) ? 'diagram' : null),
+      source_kind: meta?.sourceKind ?? local?.sourceKind ?? (isVisualId(id) ? 'html' : null),
+      title: meta?.title ?? local?.title ?? null,
+    };
+    const { error: indexErr } = await sb.from('media').upsert(row, { onConflict: 'user_id,id' });
+    check(indexErr, 'Index vault blob');
+    writeLocalValue(mediaReceiptsKey(uid), JSON.stringify({ ...readMediaMap(mediaReceiptsKey(uid)), [id]: 'supabase' }));
+    settleMedia(uid, id);
+    return id;
+  });
+}
+
+export const uploadVaultImage = (uid: string, id: string): Promise<string> => uploadVaultBlob(uid, id);
+export const uploadVaultVisual = (uid: string, id: string, meta?: Partial<CloudBlobMeta>): Promise<string> => uploadVaultBlob(uid, id, meta);
+
+export const uploadImageFile = async (userId: string, file: File | Blob, filename?: string): Promise<string> => {
+  const id = await registerLocalBlob(file, filename);
+  if (!userId || userId === 'guest' || userId === 'guest_user') return id;
+  try { return await uploadVaultImage(userId, id); }
+  catch { setCloudWarning('Image saved in this browser. Cloud upload is pending; use Retry cloud sync when connected.'); return id; }
+};
+
+/** Fetch a cloud blob by id and hydrate it into the appropriate local vault. */
+export async function fetchVaultBlobFromCloud(uid: string, id: string): Promise<CloudBlobMeta | null> {
+  try {
+    if (!currentUser || currentUser.uid !== uid || !isSupabaseConfigured) return null;
+    const sb = getSupabase();
+    const { data: row, error } = await sb.from('media').select('*')
+      .eq('user_id', uid).eq('id', id).maybeSingle();
+    check(error, 'Read media index');
+    if (!row) return null;
+    const typed = row as MediaRow;
+    const { data, error: dlErr } = await sb.storage.from(VAULT_BUCKET).download(typed.storage_path);
+    check(dlErr, 'Download vault blob');
+    if (!data) return null;
+    // slice() preserves bytes across Blob realms and sets the indexed MIME
+    // without stringifying a foreign Blob (jsdom/Node interop).
+    const blob = data.type === typed.mime ? data : data.slice(0, data.size, typed.mime);
+    // Cloud already has these exact bytes. Writing the receipt prevents a
+    // later note save from re-uploading a locally repaired visual (whose bytes
+    // differ from the content-addressed ID) and breaking other devices.
+    writeLocalValue(mediaReceiptsKey(uid), JSON.stringify({ ...readMediaMap(mediaReceiptsKey(uid)), [id]: 'supabase' }));
+    settleMedia(uid, id);
+    return {
+      blob, mime: typed.mime, filename: typed.filename || undefined,
+      kind: (typed.kind as VisualKind) || null,
+      sourceKind: (typed.source_kind as VisualSourceKind) || null,
+      title: typed.title || undefined,
+    };
+  } catch (err) {
+    console.warn('Failed to fetch blob from Supabase Vault:', id, err);
+    return null;
+  }
+}
+
+// Keep local image/visual hydration identical to the proven mediaStore path:
+// cloud blobs are written into the local IndexedDB vault and served as blob: URLs.
+setCloudMediaFetcher(async (id: string): Promise<Blob | null> => {
+  const uid = currentUser?.uid;
+  if (!uid) return null;
+  return (await fetchVaultBlobFromCloud(uid, id))?.blob || null;
+});
+
+setCloudVisualFetcher(async (id: string): Promise<CloudBlobMeta | null> => {
+  const uid = currentUser?.uid;
+  if (!uid) return null;
+  return fetchVaultBlobFromCloud(uid, id);
+});
+
+/** Drain staged blobs with bounded parallelism so many large files never stall. */
+export const retryMediaUploads = async (uid: string): Promise<void> => {
+  const ids = readMediaOutbox(uid);
+  const concurrency = 3;
+  let cursor = 0;
+  await Promise.allSettled(Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
+    while (cursor < ids.length && currentUser?.uid === uid) {
+      const id = ids[cursor++];
+      try { await uploadVaultBlob(uid, id); } catch { /* stays staged for a later retry */ }
+    }
+  }));
+};
+
+export const retryAccountSync = async (uid: string): Promise<void> => {
+  assertOwner(uid);
+  await Promise.all([retryMediaUploads(uid), accountSync.retry(uid)]);
+};
+
+/** Health of both image and visual references for a set of notes. */
+export async function checkMediaHealth(uid: string, notes: Note[]): Promise<{ ready: number; missing: string[]; pending: string[] }> {
+  const ids = [...new Set(notes.flatMap(note => note.sections.flatMap(section => [
+    ...getMediaReferences(section.content), ...getVisualReferences(section.content),
+  ])))];
+  const receipts = readMediaMap(mediaReceiptsKey(uid));
+  const missing: string[] = [];
+  for (const id of ids) {
+    if (await readLocalVaultBlob(id)) continue;
+    if (receipts[id]) continue;
+    const cloud = await fetchVaultBlobFromCloud(uid, id).catch(() => null);
+    if (!cloud) missing.push(id);
+  }
+  return { ready: ids.length - missing.length, missing, pending: readMediaOutbox(uid) };
+}
+
+/** Local-first helper kept for callers that need a data URL of a cloud image. */
+export const cloudBlobToDataUrl = async (uid: string, id: string): Promise<string | null> => {
+  const cloud = await fetchVaultBlobFromCloud(uid, id);
+  return cloud ? blobToDataUrl(cloud.blob) : null;
+};
+
+export { dataUrlToBlob };
