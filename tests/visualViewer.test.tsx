@@ -101,6 +101,9 @@ describe('VisualViewer image layout', () => {
     vi.mocked(getLocalVisualRecord).mockResolvedValue(simulation);
     render(<VisualViewer visualId={simulationId} onClose={() => undefined} />);
     const frame = await screen.findByTitle('Touch simulation') as HTMLIFrameElement;
+    expect(screen.getByRole('button', { name: 'Fixed view' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByRole('button', { name: 'Zoom in' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom view' }));
     const send = (source: MessageEventSource | null, data: unknown) => {
       window.dispatchEvent(new MessageEvent('message', { source, data }));
     };
@@ -116,6 +119,42 @@ describe('VisualViewer image layout', () => {
     await waitFor(() => expect(screen.getByText('200%')).toBeTruthy());
   });
 
+  it('keeps a simulation fixed until the user explicitly enables Zoom', async () => {
+    const simulationId = `visual_${'e'.repeat(64)}.html`;
+    vi.mocked(getLocalVisualRecord).mockResolvedValue({
+      ...record,
+      id: simulationId,
+      blob: new Blob(['<html><body>fixed simulation</body></html>'], { type: 'text/html' }),
+      kind: 'simulation', mime: 'text/html', sourceKind: 'html', title: 'Fixed simulation',
+    });
+    render(<VisualViewer visualId={simulationId} onClose={() => undefined} />);
+    const frame = await screen.findByTitle('Fixed simulation') as HTMLIFrameElement;
+    const stage = screen.getByTestId('visual-gesture-stage');
+    const transformed = stage.querySelector('[style*="transform"]');
+    const send = (type: string, pointerId: number, x: number) => window.dispatchEvent(new MessageEvent('message', {
+      source: frame.contentWindow,
+      data: { __pkVisualBridge: 1, type, pointerId, x, y: 0 },
+    }));
+
+    expect(screen.getByRole('button', { name: 'Fixed view' }).getAttribute('aria-pressed')).toBe('true');
+    expect(stage.classList.contains('touch-auto')).toBe(true);
+    send('pointerdown', 1, 0);
+    send('pointerdown', 2, 100);
+    send('pointermove', 2, 200);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(screen.queryByText('200%')).toBeNull();
+    expect(transformed?.getAttribute('style')).toContain('transform: none');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom view' }));
+    send('pointerdown', 1, 0);
+    send('pointerdown', 2, 100);
+    send('pointermove', 2, 200);
+    await waitFor(() => expect(screen.getByText('200%')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Fixed view' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Zoom in' })).toBeNull());
+    expect(transformed?.getAttribute('style')).toContain('transform: none');
+  });
+
   it('maps transformed iframe gesture coordinates into parent pixels', async () => {
     const simulationId = `visual_${'d'.repeat(64)}.html`;
     vi.mocked(getLocalVisualRecord).mockResolvedValue({
@@ -126,6 +165,7 @@ describe('VisualViewer image layout', () => {
     });
     render(<VisualViewer visualId={simulationId} onClose={() => undefined} />);
     const frame = await screen.findByTitle('Coordinate test') as HTMLIFrameElement;
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom view' }));
     Object.defineProperty(frame, 'offsetWidth', { configurable: true, value: 100 });
     Object.defineProperty(frame, 'offsetHeight', { configurable: true, value: 50 });
     frame.getBoundingClientRect = () => ({
@@ -152,6 +192,7 @@ describe('VisualViewer image layout', () => {
     });
     render(<VisualViewer visualId={simulationId} onClose={() => undefined} />);
     const frame = await screen.findByTitle('Capture test') as HTMLIFrameElement;
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom view' }));
     const send = (type: string, x: number) => window.dispatchEvent(new MessageEvent('message', {
       source: frame.contentWindow,
       data: { __pkVisualBridge: 1, type, pointerId: 1, x, y: 0 },

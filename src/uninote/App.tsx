@@ -3119,6 +3119,7 @@ interface ActiveMediaTarget {
   align: 'left' | 'center' | 'right';
   size: 'small' | 'medium' | 'large' | 'full';
   index?: number;
+  visualKind?: 'diagram' | 'graph' | 'simulation';
 }
 
 interface MarkdownPreviewProps {
@@ -3160,7 +3161,7 @@ export const LatexBlockView: React.FC<{ formula: string; displayMode?: boolean }
 LatexBlockView.displayName = 'LatexBlockView';
 
 // Memoized High-Performance Markdown Preview Component
-const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia, onOpenVisual }: MarkdownPreviewProps) => {
+export const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia, onOpenVisual }: MarkdownPreviewProps) => {
   const mediaRevision = useMediaRevision();
   const visualRevision = useVisualRevision();
   const renderRef = useRef<HTMLDivElement>(null);
@@ -3168,6 +3169,8 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
   const prevBaseContentRef = useRef<string>('');
   const cachedHtmlRef = useRef<string>('');
   const lastBaseForHtmlRef = useRef<string>('');
+  const previousMediaRevisionRef = useRef(mediaRevision);
+  const previousVisualRevisionRef = useRef(visualRevision);
 
   // Memoize base content (strip markers) so marked.parse and KaTeX only run when actual text or new media changes
   const normalizeBase = useCallback((str: string) => str.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, ''), []);
@@ -3227,17 +3230,19 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 
         const wrapper = (triggerBtn ? triggerBtn.closest('.media-embed-wrapper') : (mediaWrapper || img?.closest('.media-embed-wrapper'))) as HTMLElement | null;
 
-        let mediaType: 'image' | 'video' = 'image';
+        let mediaType: 'image' | 'video' | 'visual' = 'image';
         let rawUrl = '';
         let align: 'left' | 'center' | 'right' = 'center';
         let size: 'small' | 'medium' | 'large' | 'full' = 'large';
         let index: number | undefined = undefined;
+        let visualKind: ActiveMediaTarget['visualKind'];
 
         if (wrapper) {
-          mediaType = (wrapper.getAttribute('data-media-type') as any) || (wrapper.classList.contains('youtube-embed-wrapper') ? 'video' : 'image');
+          mediaType = (wrapper.getAttribute('data-media-type') as ActiveMediaTarget['mediaType']) || (wrapper.classList.contains('youtube-embed-wrapper') ? 'video' : 'image');
           rawUrl = wrapper.getAttribute('data-raw-url') || wrapper.getAttribute('data-video-id') || '';
-          align = (wrapper.getAttribute('data-align') as any) || 'center';
-          size = (wrapper.getAttribute('data-size') as any) || 'large';
+          align = (wrapper.getAttribute('data-align') as ActiveMediaTarget['align']) || 'center';
+          size = (wrapper.getAttribute('data-size') as ActiveMediaTarget['size']) || 'large';
+          visualKind = wrapper.getAttribute('data-visual-kind') as ActiveMediaTarget['visualKind'] || undefined;
 
           const wrappers = Array.from(container.querySelectorAll('.media-embed-wrapper'));
           const idx = wrappers.indexOf(wrapper);
@@ -3255,7 +3260,8 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
             identifier: rawUrl,
             align,
             size,
-            index
+            index,
+            visualKind
           });
         }
       }
@@ -3289,7 +3295,12 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 
     // High-Performance Fast-Path (0.1ms, 60fps): If only media layout markers changed, update layout in-place!
     // This avoids wiping the DOM, avoids reloading YouTube iframes, and avoids re-running KaTeX across the document.
-    if (currentBase === prevBaseContentRef.current && container.children.length > 0) {
+    // Store notifications can change only the rendered HTML (for example, a
+    // visual resolving from IndexedDB), so never treat those as layout-only
+    // updates and leave a loading placeholder in the DOM.
+    const storeRevisionChanged = previousMediaRevisionRef.current !== mediaRevision
+      || previousVisualRevisionRef.current !== visualRevision;
+    if (!storeRevisionChanged && currentBase === prevBaseContentRef.current && container.children.length > 0) {
       const lines = content.split('\n');
       const existingWrappers = Array.from(container.querySelectorAll('.media-embed-wrapper')) as HTMLElement[];
 
@@ -3338,6 +3349,8 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
       return;
     }
 
+    previousMediaRevisionRef.current = mediaRevision;
+    previousVisualRevisionRef.current = visualRevision;
     prevBaseContentRef.current = currentBase;
 
     // Reset container HTML to clean pre-styled content
@@ -3345,7 +3358,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 
     renderNoteMath(container);
     highlightSearch(container, searchQuery, searchMatchIndex);
-  }, [htmlContent, isEditing, searchQuery, searchMatchIndex, content, currentBase]);
+  }, [htmlContent, isEditing, searchQuery, searchMatchIndex, content, currentBase, mediaRevision, visualRevision]);
 
   return (
     <div
@@ -5123,7 +5136,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 </div>
               </div>
 
-              {activeMediaOverlay.mediaType === 'visual' && (
+              {activeMediaOverlay.mediaType === 'visual' && activeMediaOverlay.visualKind !== 'simulation' && (
                 <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/[0.04] border border-white/10 p-3">
                   <div>
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-text/50">Zoom diagram</p>

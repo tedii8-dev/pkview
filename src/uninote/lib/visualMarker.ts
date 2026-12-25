@@ -271,10 +271,10 @@ export async function repairVisualBlob(
     if (!source) return null;
     const withoutRejectedPatch = stripLegacyVisualRuntimePatch(source);
     const hygiene = cleanVisualSource(withoutRejectedPatch);
-    // Ordinary HTML keeps native document.write semantics. Only the small
-    // wheel/double-click bridge is installed when it is missing; old synthetic
-    // writer patches are removed from the in-memory display representation.
-    if (hygiene.text === source && hygiene.text.includes('__pkVisualBridge')) return null;
+    // Ordinary HTML keeps native document.write semantics. Install or upgrade
+    // only the display bridge; old synthetic writer patches are removed from
+    // the in-memory representation. Do not skip legacy bridges here: inline
+    // previews use this same repair path, and the original blob stays untouched.
     const withRuntime = injectVisualBridge(hygiene.text);
     if (withRuntime === source) return null;
     return {
@@ -404,12 +404,14 @@ function looksLikeJs(text: string): boolean {
 
 /**
  * Tiny bridge injected into every generated simulation document. It forwards
- * wheel / double-click gestures to the viewer (via postMessage) so zooming
- * works even when the pointer is over the simulation iframe itself — wheel
- * events never cross document boundaries on their own. The viewer validates
- * both the message shape and `event.source` before acting.
+ * wheel / double-click / pointer gestures to the viewer only when the viewer
+ * explicitly enables Zoom mode. Fixed mode is the default, so native simulation
+ * controls keep their normal touch behavior. The viewer validates both the
+ * message shape and `event.source` before acting.
  */
 const BRIDGE_SCRIPT = `<script>(function(){try{
+/* __pkVisualBridgeMode:1 */
+var gesturesEnabled=false;
 var mem={};var shim={getItem:function(k){return k in mem?mem[k]:null;},setItem:function(k,v){mem[k]=String(v);},removeItem:function(k){delete mem[k];},clear:function(){mem={};},key:function(i){var ks=Object.keys(mem);return i<ks.length?ks[i]:null;},get length(){return Object.keys(mem).length;}};
 try{Object.defineProperty(window,'localStorage',{value:shim,configurable:true});Object.defineProperty(window,'sessionStorage',{value:shim,configurable:true});}catch(e){}
 function report(m){try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:String(m||'').slice(0,400)},'*');}catch(_){}
@@ -423,19 +425,24 @@ function report(m){try{parent.postMessage({__pkVisualBridge:1,type:'runtime-erro
 window.addEventListener('error',function(e){var t=e.target;if(t&&t!==window&&(t.tagName==='SCRIPT'||t.tagName==='LINK'||t.tagName==='IMG')){var local=t.getAttribute('src')||t.getAttribute('href')||'';report('Could not load "'+local+'" — include that file in the same ZIP or folder as the simulation.');return;}report((e.message||(e.error&&e.error.message)||'Unknown script error')+(e.lineno?' (line '+e.lineno+')':''));},true);
 window.addEventListener('unhandledrejection',function(e){report('Unhandled promise rejection: '+(e.reason&&e.reason.message||e.reason));});
 function send(m){m.__pkVisualBridge=1;try{parent.postMessage(m,'*');}catch(_){}}
-function point(type,e){send({type:type,pointerId:e.pointerId,x:e.clientX,y:e.clientY,pointerType:e.pointerType||''});}
-function capture(e){try{if(e.target&&e.target.setPointerCapture)e.target.setPointerCapture(e.pointerId);}catch(_){}}
-['pointerdown','pointermove','pointerup','pointercancel'].forEach(function(type){window.addEventListener(type,function(e){if(type==='pointerdown'&&e.pointerType==='mouse'&&e.button!==0)return;if(type==='pointerdown')capture(e);point(type,e);},{passive:true});});
+window.addEventListener('message',function(e){
+  if(e.source!==window.parent)return;
+  var d=e.data;
+  if(d&&d.__pkVisualBridge===1&&d.type==='view-mode')gesturesEnabled=d.mode==='zoom';
+});
+function point(type,e){if(!gesturesEnabled)return;send({type:type,pointerId:e.pointerId,x:e.clientX,y:e.clientY,pointerType:e.pointerType||''});}
+function capture(e){if(!gesturesEnabled)return;try{if(e.target&&e.target.setPointerCapture)e.target.setPointerCapture(e.pointerId);}catch(_){}}
+['pointerdown','pointermove','pointerup','pointercancel'].forEach(function(type){window.addEventListener(type,function(e){if(!gesturesEnabled)return;if(type==='pointerdown'&&e.pointerType==='mouse'&&e.button!==0)return;if(type==='pointerdown')capture(e);point(type,e);},{passive:true});});
 window.addEventListener('lostpointercapture',function(e){point('lostpointercapture',e);},{passive:true});
 if(!window.PointerEvent){
   function touchPoint(type,t){send({type:type,pointerId:t.identifier,x:t.clientX,y:t.clientY,pointerType:'touch'});}
-  window.addEventListener('touchstart',function(e){if(e.cancelable)e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointerdown',e.changedTouches[i]);},{passive:false});
-  window.addEventListener('touchmove',function(e){if(e.cancelable)e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointermove',e.changedTouches[i]);},{passive:false});
-  window.addEventListener('touchend',function(e){for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointerup',e.changedTouches[i]);},{passive:true});
-  window.addEventListener('touchcancel',function(e){for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointercancel',e.changedTouches[i]);},{passive:true});
+  window.addEventListener('touchstart',function(e){if(!gesturesEnabled)return;if(e.cancelable)e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointerdown',e.changedTouches[i]);},{passive:false});
+  window.addEventListener('touchmove',function(e){if(!gesturesEnabled)return;if(e.cancelable)e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointermove',e.changedTouches[i]);},{passive:false});
+  window.addEventListener('touchend',function(e){if(!gesturesEnabled)return;for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointerup',e.changedTouches[i]);},{passive:true});
+  window.addEventListener('touchcancel',function(e){if(!gesturesEnabled)return;for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointercancel',e.changedTouches[i]);},{passive:true});
 }
-window.addEventListener('wheel',function(e){parent.postMessage({__pkVisualBridge:1,type:'wheel',deltaY:e.deltaY,ctrlKey:!!e.ctrlKey},'*')},{passive:true});
-window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBridge:1,type:'dblclick'},'*')});
+window.addEventListener('wheel',function(e){if(!gesturesEnabled)return;send({type:'wheel',deltaY:e.deltaY,ctrlKey:!!e.ctrlKey})},{passive:true});
+window.addEventListener('dblclick',function(){if(!gesturesEnabled)return;send({type:'dblclick'})});
 }catch(_){}})();<\/script>`;
 
 // Dark fallback document background: a simulation whose CSS or scripts fail
@@ -462,9 +469,9 @@ export function injectVisualBridge(html: string): string {
   const oldBridge = /<script\b[^>]*>[\s\S]*?__pkVisualBridge:1[\s\S]*?<\/script\s*>/gi;
   const existing = source.match(oldBridge)?.[0];
   if (existing) {
-    // Older stored visuals have wheel/dblclick only. Replace that display-only
-    // bridge with the pointer-capable version; the original Blob is not changed.
-    if (existing.includes("type:'pointerdown'") || existing.includes('type:"pointerdown"')) return source;
+    // Upgrade only the display-only bridge. The original content-addressed
+    // Blob is never rewritten; newer mode-aware bridges are left untouched.
+    if (existing.includes('__pkVisualBridgeMode:1')) return source;
     return source.replace(oldBridge, BRIDGE_SCRIPT);
   }
   if (source.includes('__pkVisualBridge')) return source;

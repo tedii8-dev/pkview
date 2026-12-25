@@ -129,6 +129,14 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
     expect(upgraded).toContain('__pkVisualBridge');
     expect(await repairVisualBlob(new Blob([upgraded], { type: 'text/html' }), 'text/html')).toBeNull();
 
+    // A legacy display-only bridge is upgraded for inline previews too, while
+    // the original content-addressed blob remains the source of truth.
+    const legacyBridge = '<!doctype html><html><head><script>window.addEventListener("wheel",function(e){parent.postMessage({__pkVisualBridge:1,type:"wheel",deltaY:e.deltaY},"*")});<\/script></head><body>legacy</body></html>';
+    const upgradedLegacy = await repairVisualBlob(new Blob([legacyBridge], { type: 'text/html' }), 'text/html');
+    expect(upgradedLegacy).not.toBeNull();
+    expect(await upgradedLegacy!.blob.text()).toContain('__pkVisualBridgeMode:1');
+    expect(await legacyBridge).toContain('type:"wheel"');
+
     // Ordinary HTML and generated JavaScript both retain native document.write.
     const ordinary = htmlDoc('<script>document.write(\'<p>HTML</p>\');</script>');
     expect(injectVisualBridge(ordinary)).not.toContain('__pkSafeDocumentWriter');
