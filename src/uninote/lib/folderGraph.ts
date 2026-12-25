@@ -33,7 +33,7 @@ export interface FolderLevelNode extends FolderNode { level: number }
 export function moveFolderTree<T extends FolderLevelNode>(folders: T[], id: string, parentId: string | null, newLevel = 1): T[] {
   if (!canMoveFolder(folders, id, parentId)) return folders;
   const parent = parentId ? folders.find(folder => folder.id === parentId) : null;
-  const movedLevel = parentId ? (parent?.level || 0) + 1 : newLevel;
+  const movedLevel = parentId ? (parent?.level || 1) + 1 : newLevel;
   const next = folders.map(folder => folder.id === id ? { ...folder, parentId, level: movedLevel } : folder);
   const subtree = collectFolderIds(next, id);
   const byId = new Map(next.map(folder => [folder.id, folder]));

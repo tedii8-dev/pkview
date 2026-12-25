@@ -288,4 +288,17 @@ describe('Folder tree hardening', () => {
     expect(moveFolderTree(folders, 'root', 'grandchild')).toBe(folders);
     expect(moveFolderTree(folders, 'missing', null)).toBe(folders);
   });
+
+  it('preserves the existing level convention for legacy zero-level folders', () => {
+    const legacy = [
+      { id: 'legacy-root', parentId: null, level: 0 },
+      { id: 'legacy-child', parentId: 'legacy-root', level: 1 },
+      { id: 'legacy-moved', parentId: null, level: 1 },
+      { id: 'legacy-grandchild', parentId: 'legacy-moved', level: 2 },
+    ];
+    const moved = moveFolderTree(legacy, 'legacy-moved', 'legacy-root');
+    expect(moved.find(folder => folder.id === 'legacy-moved')?.level).toBe(2);
+    expect(moved.find(folder => folder.id === 'legacy-grandchild')?.level).toBe(3);
+    expect(moved.find(folder => folder.id === 'legacy-child')?.level).toBe(1);
+  });
 });
