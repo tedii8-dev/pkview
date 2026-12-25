@@ -150,6 +150,14 @@ export function backupMarkdown(backup: VaultBackup): string {
   return backup.notes.map(note => `# ${note.title}\n\n` + note.sections.map(section => `## ${section.title}\n\n${section.content.replace(/(^|[\s(])(media_[a-zA-Z0-9._-]+)(?=[\s)"']|$)/gm, (_, prefix, id) => prefix + (backup.media[id] || id)).replace(/visual_[a-f0-9]{64}\.[a-z0-9]+/gi, id => `[visual: ${backup.visuals?.[id.toLowerCase()]?.title || id}]`)}`).join('\n\n')).join('\n\n---\n\n');
 }
 export function downloadFile(content: string, filename: string, type: string) {
-  const url = URL.createObjectURL(new Blob([content], { type })); const link = document.createElement('a');
-  link.href = url; link.download = filename.replace(/[\\/:*?"<>|]/g, '_'); link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename.replace(/[\\/:*?"<>|]/g, '_');
+  // Some browsers ignore clicks on anchors that are not in the document.
+  document.body.appendChild(link);
+  try { link.click(); } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }

@@ -30,7 +30,7 @@ export const ConfirmModal = ({ isOpen, title, message, confirmLabel = "Delete", 
     {isOpen && (
       <div
         role="dialog" aria-modal="true" aria-label={title}
-        className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+        className="fixed inset-0 z-[170] flex items-center justify-center p-4"
         style={{ background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)' }}
         onClick={onCancel}
       >
@@ -92,7 +92,7 @@ const PromptModalContent = ({ isOpen, title, defaultValue, onConfirm, onCancel }
       {isOpen && (
         <div
           role="dialog" aria-modal="true" aria-label={title}
-        className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+        className="fixed inset-0 z-[170] flex items-center justify-center p-4"
           style={{ background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)' }}
           onClick={(e) => {
             if (e.target === e.currentTarget) {
@@ -201,7 +201,7 @@ const YouTubeModalContent = ({ isOpen, onClose, onInsert }: YouTubeModalProps) =
     <AnimatePresence>
       {isOpen && (
         <div
-          className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[170] flex items-center justify-center p-4"
           style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)' }}
           onClick={onClose}
         >
@@ -554,7 +554,7 @@ const ImageModalContent = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
     <AnimatePresence>
       {isOpen && (
         <div
-          className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[170] flex items-center justify-center p-4"
           style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)' }}
           onClick={onClose}
         >
@@ -1011,7 +1011,7 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
 
   return (
         <div
-          className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[170] flex items-center justify-center p-4"
           style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(8px)' }}
           onClick={onClose}
         >

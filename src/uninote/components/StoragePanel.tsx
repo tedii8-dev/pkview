@@ -46,7 +46,7 @@ export function StorageMeter({ noteBytes }: { noteBytes: number }) {
       </div>
       <div className="flex items-start gap-2 text-[11px] text-text/50 leading-relaxed">
         {folder ? <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400" /> : <HardDrive className="w-4 h-4 shrink-0" />}
-        <span>{folder ? `Local folder vault: ${folder.name}. Notes, images and visuals are mirrored there.` : 'Browser storage is active. Use the sidebar’s Switch to Local button to choose a device folder.'}</span>
+        <span>{folder ? `Local folder vault: ${folder.name}. Notes, images and visuals are mirrored there.` : 'Browser storage is active. Open the user panel and choose Switch local Vault to select a device folder.'}</span>
       </div>
     </div>
   );

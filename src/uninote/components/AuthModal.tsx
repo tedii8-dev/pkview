@@ -47,7 +47,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSubmit 
     <AnimatePresence>
       {isOpen && (
         <div
-          className="fixed inset-0 z-[100002] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md"
+          className="fixed inset-0 z-[180] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md"
           onClick={close}
         >
           <motion.div

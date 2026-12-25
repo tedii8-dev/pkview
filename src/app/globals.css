@@ -369,7 +369,7 @@ h1, h2, h3 {
   justify-content: space-around;
   align-items: center;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
-  z-index: 10000;
+  z-index: 40;
   padding: 0 12px;
   gap: 0;
 }
@@ -645,7 +645,7 @@ h1, h2, h3 {
 .sticky-editor-toolbar {
   position: sticky;
   top: 0;
-  z-index: 1000;
+  z-index: 30;
   background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -908,6 +908,14 @@ mark.search-match-active {
 .visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger:hover::after {
   background: #000000;
   box-shadow: none;
+}
+
+/* Inline diagram pinch/pan is a temporary view transform. It does not alter
+   the saved media marker or the layout panel's width/alignment controls. */
+.visual-embed-wrapper:not(.visual-simulation-wrapper) > img {
+  transform: translate(var(--inline-visual-x, 0px), var(--inline-visual-y, 0px)) scale(var(--inline-visual-scale, 1));
+  transform-origin: center;
+  will-change: transform;
 }
 
 /* Broken image/visual blob: replace the browser's raw alt-text with an

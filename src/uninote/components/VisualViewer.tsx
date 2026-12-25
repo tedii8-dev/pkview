@@ -317,7 +317,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   const toolBtn = "p-2 rounded-lg hover:bg-white/10 text-text/70 hover:text-text transition-colors min-w-[40px] min-h-[40px] flex items-center justify-center";
 
   return (
-        <div className="fixed inset-0 z-[100003] flex flex-col bg-black/85 backdrop-blur-md" role="dialog" aria-modal="true" aria-label={record?.title || 'Visual viewer'} onClick={onClose}>
+        <div className="fixed inset-0 z-[190] flex flex-col bg-black/85 backdrop-blur-md" role="dialog" aria-modal="true" aria-label={record?.title || 'Visual viewer'} onClick={onClose}>
           <motion.div
             ref={dialogRef}
             initial={{ opacity: 0, scale: 0.98 }}

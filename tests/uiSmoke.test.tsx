@@ -34,7 +34,10 @@ describe('UI smoke guards', () => {
   it('editor toolbar and hero still ship the required SDK/VS controls (regression guard)', () => {
     const app = readFileSync(resolve(__dirname, '../src/uninote/App.tsx'), 'utf8');
     expect(app).toContain('title="Insert Visual (Code Simulation or Diagram)"');
-    expect(app).toContain('data-testid="switch-to-local"');
+    expect(app).toContain('data-testid="switch-local-vault"');
+    expect(app).toContain('Switch local Vault');
+    expect(app).not.toContain('data-testid="switch-to-local"');
+    expect(app).not.toContain('Switch to Local');
     expect(app).toContain('aria-label="Zoom in diagram"');
     expect(app).toContain('aria-label="Zoom out diagram"');
     expect(app).toContain('<Code size={20} strokeWidth={2.75} />');

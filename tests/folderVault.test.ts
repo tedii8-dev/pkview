@@ -138,6 +138,30 @@ describe('explicit folder vault', () => {
     expect(await listFolderFiles(root, 'media')).toContain(`media/${encodeFolderFilePart(imageId)}`);
   });
 
+  it('reconciles stale folder values while retaining folder-only data', async () => {
+    const { parent, root } = await makeFolder();
+    await activateFolderVault(parent as any);
+    const suffix = `${Date.now().toString(16)}`;
+    const currentKey = `uninote_current_mirror_${suffix}`;
+    const staleKey = `uninote_stale_mirror_${suffix}`;
+    const folderOnlyKey = `uninote_folder_only_mirror_${suffix}`;
+    writeLocalValue(currentKey, 'current browser value');
+    await flush();
+    // Model a browser deletion that has not flushed yet. It must win over the
+    // stale folder copy, unlike a genuinely folder-only value below.
+    removeLocalValue(staleKey);
+    await writeFolderText(root, `kv/${encodeFolderFilePart(staleKey)}`, 'stale folder value');
+    await writeFolderText(root, `kv/${encodeFolderFilePart(folderOnlyKey)}`, 'folder-only value');
+
+    await restoreFolderVaultData();
+    await mirrorCurrentVaultToFolder();
+
+    expect(await readFolderText(root, `kv/${encodeFolderFilePart(currentKey)}`)).toBe('current browser value');
+    expect(await readFolderText(root, `kv/${encodeFolderFilePart(staleKey)}`)).toBeNull();
+    expect(await readFolderText(root, `kv/${encodeFolderFilePart(folderOnlyKey)}`)).toBe('folder-only value');
+    expect(readLocalValue(folderOnlyKey)).toBe('folder-only value');
+  });
+
   it('keeps browser values during hydration and migrates only folder-only keys', async () => {
     const { parent, root } = await makeFolder();
     const suffix = `${Date.now().toString(16)}`;

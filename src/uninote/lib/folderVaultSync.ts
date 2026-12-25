@@ -6,6 +6,7 @@ import {
   listFolderFiles,
   readFolderBlob,
   readFolderJson,
+  removeFolderFile,
   writeFolderBlob,
   writeFolderJson,
   writeFolderText,
@@ -51,6 +52,23 @@ async function writeVisual(root: FolderDirectory, record: VisualRecord): Promise
   await writeFolderJson(root, folderMetadataPath('visuals', record.id), metadata);
 }
 
+async function removeStaleFolderValues(root: FolderDirectory, currentKeys: Set<string>): Promise<void> {
+  let paths: string[];
+  try { paths = await listFolderFiles(root, 'kv'); }
+  catch { return; }
+  for (const path of paths) {
+    if (!path.startsWith('kv/') || path.slice(3).includes('/')) continue;
+    let key: string;
+    try { key = decodeURIComponent(path.slice(3)); }
+    catch { continue; }
+    // Only reconcile keys owned by the durable vault. Unrelated files in the
+    // selected parent folder, and unknown files in its vault directory, are
+    // never touched.
+    if (!key || !isDurableKey(key) || currentKeys.has(key)) continue;
+    await removeFolderFile(root, path);
+  }
+}
+
 /** Copy the current durable state into the explicitly selected folder. */
 export async function mirrorCurrentVaultToFolder(): Promise<void> {
   const root = getActiveFolderRoot();
@@ -59,6 +77,7 @@ export async function mirrorCurrentVaultToFolder(): Promise<void> {
   // here, so this async work cannot invalidate the original click activation.
   await flush();
   const keys = listLocalKeys().filter(isDurableKey);
+  const currentKeys = new Set(keys);
   for (const key of keys) {
     const value = readLocalValue(key);
     if (value !== null) await writeFolderText(root, `kv/${encodeFolderFilePart(key)}`, value);
@@ -73,6 +92,9 @@ export async function mirrorCurrentVaultToFolder(): Promise<void> {
     if (record.blob.size > MAX_BLOB_BYTES) throw new Error(`Visual ${record.id} exceeds the folder vault size limit`);
     await writeVisual(root, record);
   }
+  // A stale folder value must not be restored later as if it were a newer
+  // browser deletion. Reconcile only after every current write has succeeded.
+  await removeStaleFolderValues(root, currentKeys);
 }
 
 async function restoreMedia(root: FolderDirectory): Promise<void> {

@@ -47,6 +47,7 @@ import {
 import { cn } from './lib/utils';
 import { getAvatarUrl } from './lib/userIdentity';
 import { attachVisualStatusHandlers, attachVisualLoadFallback, clearRecoveredVisualErrors } from './lib/visualErrorHandlers';
+import { attachInlineVisualGestures } from './lib/inlineVisualGestures';
 import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
@@ -64,6 +65,7 @@ import {
   type FolderVaultSelection,
 } from './lib/folderVault';
 import { mirrorCurrentVaultToFolder, restoreFolderVaultData } from './lib/folderVaultSync';
+import { emitOverlayOpen, OVERLAY_OPEN_EVENT } from './lib/overlayEvents';
 
 // --- Custom UI Components ---
 
@@ -550,8 +552,16 @@ export default function App() {
     onCancel?: () => void
   } | null>(null);
   const [promptModal, setPromptModalState] = useState<{ isOpen: boolean, title: string, defaultValue: string, onConfirm: (value: string) => void } | null>(null);
-  const setConfirmModal = (value: typeof confirmModal) => { editorFlushRef.current?.(); setConfirmModalState(value); };
-  const setPromptModal = (value: typeof promptModal) => { editorFlushRef.current?.(); setPromptModalState(value); };
+  const setConfirmModal = (value: typeof confirmModal) => {
+    editorFlushRef.current?.();
+    if (value) emitOverlayOpen();
+    setConfirmModalState(value);
+  };
+  const setPromptModal = (value: typeof promptModal) => {
+    editorFlushRef.current?.();
+    if (value) emitOverlayOpen();
+    setPromptModalState(value);
+  };
   const pendingMediaWrites = React.useSyncExternalStore(subscribeMedia, getPendingMediaWrites, () => 0);
   const storageWarning = React.useSyncExternalStore(subscribeStorageWarnings, getStorageWarning, () => null);
   const [toasts, setToasts] = useState<{ id: string; message: string; type: 'info' | 'success' | 'error' }[]>([]);
@@ -579,8 +589,10 @@ export default function App() {
       try {
         editorFlushRef.current?.();
         const selection = await pickFolderVault(picker);
-        await mirrorCurrentVaultToFolder();
+        // Load folder-only values first. Browser values still win conflicts,
+        // while stale folder values can then be reconciled by the mirror.
         await restoreFolderVaultData();
+        await mirrorCurrentVaultToFolder();
         setFolderVault(selection);
         showToast(`Local folder vault active: ${selection.name}. Notes, images and visuals will be saved there.`, 'success');
       } catch (error: any) {
@@ -780,6 +792,24 @@ export default function App() {
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
+  // A newly opened panel replaces competing dashboard panels. The editor
+  // listens to the same event and closes its own panels as well. Closing a
+  // panel still only changes that panel; it does not reset vault state.
+  useEffect(() => {
+    const closeDashboardOverlays = () => {
+      setIsUserDrawerOpen(false);
+      setIsThemePickerOpen(false);
+      setExportTarget(null);
+      setMovingFolder(null);
+      setMovingNote(null);
+      setConfirmModalState(null);
+      setPromptModalState(null);
+      setIsAuthModalOpen(false);
+    };
+    window.addEventListener(OVERLAY_OPEN_EVENT, closeDashboardOverlays);
+    return () => window.removeEventListener(OVERLAY_OPEN_EVENT, closeDashboardOverlays);
+  }, []);
+
   const migrateGuestDataToUser = async (
     uid: string, guestFolders: Folder[], guestNotes: Note[], email?: string | null, displayName?: string | null, backgroundSync = true
   ) => {
@@ -887,6 +917,7 @@ export default function App() {
     editorFlushRef.current?.();
     try {
       await logout();
+      emitOverlayOpen();
       setIsUserDrawerOpen(false);
       setIsAuthModalOpen(true);
     } catch {
@@ -1317,7 +1348,7 @@ export default function App() {
               <Edit2 size={16} />
             </button>
             <button
-              onClick={(e) => { e.stopPropagation(); setMovingFolder(folder); }}
+              onClick={(e) => { e.stopPropagation(); emitOverlayOpen(); setMovingFolder(folder); }}
               className="p-1.5 rounded-lg text-text/50 hover:text-text hover:bg-white/10 transition-colors"
               title="Move Folder"
             >
@@ -1487,6 +1518,7 @@ export default function App() {
     setExportCurrentOnly(false);
     const folders = loadGuestFolders(user?.uid); const included = new Set<string>(); let parent = latest.folderId;
     while (parent && !included.has(parent)) { included.add(parent); parent = folders.find(folder => folder.id === parent)?.parentId || ''; }
+    emitOverlayOpen();
     setExportTarget({ notes: [latest], folders: folders.filter(folder => included.has(folder.id)), title: latest.title, sectionIndex: currentSectionIndex }); window.dispatchEvent(new Event('pk-close-media-overlay'));
   };
   const exportNotes = async (format: 'json' | 'md' | 'html', chooseFolder = false) => {
@@ -1779,24 +1811,6 @@ export default function App() {
 
               {/* Right: Working Import button + User menu button */}
               <div className="flex items-center justify-end flex-wrap gap-2 sm:gap-3">
-                {/* Keep the local-folder entry point visible in the main UI.
-                    The drawer retains its own copy while open, so there is
-                    never a hidden or duplicate picker trigger. */}
-                {!isUserDrawerOpen && (
-                  <button
-                    type="button"
-                    data-testid="switch-to-local"
-                    onClick={handleSwitchToLocal}
-                    disabled={isSwitchingFolder}
-                    aria-label={folderVault ? `Local folder: ${folderVault.name}` : 'Switch to local folder'}
-                    title={folderVault ? `Local folder: ${folderVault.name}` : 'Choose a device folder for local storage'}
-                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-text font-medium text-xs transition-all cursor-pointer disabled:opacity-50 shrink-0"
-                  >
-                    <HardDrive className="w-3.5 h-3.5 text-accent" />
-                    <span>{isSwitchingFolder ? 'Choose…' : folderVault ? 'Local folder' : 'Switch to Local'}</span>
-                  </button>
-                )}
-
                 {/* Working Import Button */}
                 <label
                   className="flex items-center gap-2 px-3 sm:px-3.5 py-2 rounded-xl bg-accent text-on-accent font-bold text-xs sm:text-sm hover:bg-accent/90 active:scale-95 transition-all shadow-md shadow-accent/15 cursor-pointer shrink-0"
@@ -1815,7 +1829,7 @@ export default function App() {
                 {!user && (
                   <button
                     type="button"
-                    onClick={() => setIsAuthModalOpen(true)}
+                    onClick={() => { emitOverlayOpen(); setIsAuthModalOpen(true); }}
                     className="hidden sm:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-text font-medium text-xs transition-all cursor-pointer"
                     title="Sign in to Pk-Note"
                   >
@@ -1826,7 +1840,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setIsUserDrawerOpen(true)}
+                  onClick={() => { emitOverlayOpen(); setIsUserDrawerOpen(true); }}
                   className="flex items-center gap-1.5 p-1 rounded-2xl hover:bg-white/5 border border-white/10 transition-all cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                   title="Open Account & Settings"
                   aria-label="Open Account & Settings"
@@ -1855,8 +1869,7 @@ export default function App() {
             {cloudWarning && user && <div role="alert" className="my-3 p-4 rounded-xl bg-amber-500/15 border border-amber-500 text-text text-sm">
               {cloudWarning} <button className="ml-3 underline" onClick={() => { void handleSyncLocalToCloud(); }}>Retry cloud sync</button>
               {readLocalValue(`uninote_conflicts_${user.uid}`) && <button className="ml-3 underline" onClick={() => {
-                const url = URL.createObjectURL(new Blob([readLocalValue(`uninote_conflicts_${user.uid}`) || '[]'], { type: 'application/json' }));
-                const link = document.createElement('a'); link.href = url; link.download = 'uninote-conflict-backup.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                downloadFile(readLocalValue(`uninote_conflicts_${user.uid}`) || '[]', 'uninote-conflict-backup.json', 'application/json');
               }}>Download conflict backup</button>}
             </div>}
             {pendingMediaWrites > 0 && <div role="status" className="my-3 p-3 rounded-xl bg-accent/10 text-text text-sm">Saving image locally… Wait before closing this tab.</div>}
@@ -1901,14 +1914,14 @@ export default function App() {
                       setIsUserDrawerOpen(false);
                       setIsThemePickerOpen(false);
                     }}
-                    className="fixed inset-0 bg-black/65 backdrop-blur-sm z-[9999]"
+                    className="fixed inset-0 bg-black/65 backdrop-blur-sm z-[130]"
                   />
                   <motion.aside
                     initial={{ x: '100%' }}
                     animate={{ x: 0 }}
                     exit={{ x: '100%' }}
                     transition={{ type: 'spring', damping: 26, stiffness: 300 }}
-                    className="fixed top-0 right-0 bottom-0 w-84 max-w-[88vw] bg-surface border-l border-white/10 z-[10000] p-6 flex flex-col justify-between shadow-2xl overflow-y-auto"
+                    className="fixed top-0 right-0 bottom-0 w-84 max-w-[88vw] bg-surface border-l border-white/10 z-[140] p-6 flex flex-col justify-between shadow-2xl overflow-y-auto"
                   >
                     <div className="space-y-6">
                       {/* Drawer Header with Close Button */}
@@ -1961,15 +1974,16 @@ export default function App() {
                       <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/10 space-y-2">
                         <button
                           type="button"
+                          data-testid="switch-local-vault"
                           onClick={handleSwitchToLocal}
                           disabled={isSwitchingFolder}
                           className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-accent/15 border border-accent/30 text-accent font-semibold text-xs hover:bg-accent/25 transition-all cursor-pointer disabled:opacity-50"
                         >
                           <HardDrive className="w-4 h-4" />
-                          <span>{isSwitchingFolder ? 'Choose a folder…' : folderVault ? `Local folder: ${folderVault.name}` : 'Switch to Local'}</span>
+                          <span>{isSwitchingFolder ? 'Choose a folder…' : 'Switch local Vault'}</span>
                         </button>
                         <p className="text-[11px] text-text/45 leading-relaxed">
-                          {folderVault ? 'Notes, folders, images and visuals are mirrored to this device folder.' : 'Choose a device folder to keep a durable local copy. Your existing browser vault is not deleted.'}
+                          {folderVault ? `Notes, folders, images and visuals are mirrored to ${folderVault.name}.` : 'Choose a device folder to keep a durable local copy. Your existing browser vault is not deleted.'}
                         </p>
                       </div>
 
@@ -1980,7 +1994,7 @@ export default function App() {
                             Sign in with email to sync your notes, images and visuals across devices in your private Pk-Note cloud vault.
                           </p>
                           <button
-                            onClick={() => { setIsUserDrawerOpen(false); setIsAuthModalOpen(true); }}
+                            onClick={() => { emitOverlayOpen(); setIsUserDrawerOpen(false); setIsAuthModalOpen(true); }}
                             className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-accent text-on-accent font-semibold text-xs hover:bg-accent/90 active:scale-[0.98] transition-all shadow-md cursor-pointer"
                           >
                             <LogIn className="w-3.5 h-3.5 text-on-accent" />
@@ -2058,6 +2072,7 @@ export default function App() {
                         }}><Download className="inline w-4 h-4 mr-2" />{pwa.installed ? 'Pk-Note installed' : 'Install Pk-Note'}</button>
                         <button className="w-full p-3 rounded-xl border border-white/10 text-left" onClick={() => {
                           editorFlushRef.current?.(); setExportCurrentOnly(false);
+                          emitOverlayOpen();
                           setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay'));
                         }}><Download className="inline w-4 h-4 mr-2" />Export all notes & folders</button>
                       </div>
@@ -2079,7 +2094,7 @@ export default function App() {
                           </div>}
                           <div className="flex gap-2 pt-1">
                             {user && <button onClick={() => { void handleSyncLocalToCloud(); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Retry cloud sync</button>}
-                            <button onClick={() => { setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay')); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
+                            <button onClick={() => { emitOverlayOpen(); setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay')); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
                           </div>
                           {mediaHealth?.missing ? <p className="text-xs text-amber-400">Some images exist nowhere (this browser or cloud). Notes and layouts are intact — re-insert those images to restore them.</p> : null}
                         </div>
@@ -2691,7 +2706,7 @@ export default function App() {
                                         <Edit2 size={16} strokeWidth={2.5} />
                                       </button>
                                       <button
-                                        onClick={(e) => { e.stopPropagation(); setMovingNote(note); }}
+                                        onClick={(e) => { e.stopPropagation(); emitOverlayOpen(); setMovingNote(note); }}
                                         className="admin-action-btn bg-black/60 backdrop-blur-md border border-white/10 hover:text-blue-400"
                                         title="Move Note"
                                       >
@@ -2842,7 +2857,7 @@ export default function App() {
             </main>
           </motion.div>
         </AnimatePresence>
-      {exportTarget && <div className="fixed inset-0 z-[250] bg-black/70 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Export notes">
+      {exportTarget && <div className="fixed inset-0 z-[120] bg-black/70 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Export notes">
         <div className="bg-surface text-text border border-subtle rounded-2xl p-6 w-full max-w-md space-y-4">
           <h2 className="font-bold text-xl">Export {exportTarget.notes.length} note(s)</h2>
           <p className="text-sm text-muted">JSON includes all selected notes, folders, timestamps and local image Blobs. Markdown and HTML include all selected sections. External URLs remain external.</p>
@@ -2861,13 +2876,13 @@ export default function App() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setMovingFolder(null)}
-              className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[80]"
+              className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[100]"
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md bg-surface border border-white/10 z-[90] p-8 rounded-3xl shadow-2xl"
+              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md bg-surface border border-white/10 z-[110] p-8 rounded-3xl shadow-2xl"
             >
               <div className="flex items-center justify-between mb-6">
                 <h3 className="text-xl font-bold text-text">Move Folder</h3>
@@ -2907,13 +2922,13 @@ export default function App() {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setMovingNote(null)}
-              className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[80]"
+              className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[100]"
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md bg-surface border border-white/10 z-[90] p-8 rounded-3xl shadow-2xl"
+              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md bg-surface border border-white/10 z-[110] p-8 rounded-3xl shadow-2xl"
             >
               <div className="flex items-center justify-between mb-6">
                 <h3 className="text-xl font-bold text-text">Move Note</h3>
@@ -2954,27 +2969,9 @@ export default function App() {
         variant={confirmModal?.variant}
         onConfirm={confirmModal?.onConfirm || (() => {})}
         onCancel={() => {
-          if (confirmModal?.title === "Export Vault") {
-            // Special case for export: Cancel means "Current Only"
-            const note = selectedNote;
-            if (note) {
-              const vaultData = {
-                title: note.title,
-                sections: [note.sections[0]], // Simplified for now, ideally we'd know currentSectionIndex
-                exportedAt: Date.now(),
-                appVersion: '1.0'
-              };
-              const blob = new Blob([JSON.stringify(vaultData)], { type: 'application/json' });
-              const url = URL.createObjectURL(blob);
-              const link = document.createElement('a');
-              link.href = url;
-              link.download = `${note.title.replace(/\s+/g, '_')}_Section.json`;
-              document.body.appendChild(link);
-              link.click();
-              document.body.removeChild(link);
-              URL.revokeObjectURL(url);
-            }
-          }
+          // Cancellation is side-effect free. In particular, Export Cancel
+          // must not download a current-section backup as a legacy workaround.
+          confirmModal?.onCancel?.();
           setConfirmModal(null);
         }}
       />
@@ -2988,7 +2985,7 @@ export default function App() {
       />
 
       {/* Global Toast Notifications */}
-      <div className="fixed bottom-6 right-6 z-[100000] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4">
+      <div className="fixed bottom-6 right-6 z-[300] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4">
         <AnimatePresence>
           {toasts.map(t => (
             <motion.div
@@ -3180,6 +3177,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
   const mediaRevision = useMediaRevision();
   const visualRevision = useVisualRevision();
   const renderRef = useRef<HTMLDivElement>(null);
+  const inlineGesturesRef = useRef<ReturnType<typeof attachInlineVisualGestures> | null>(null);
   const prevBaseContentRef = useRef<string>('');
   const cachedHtmlRef = useRef<string>('');
   const lastBaseForHtmlRef = useRef<string>('');
@@ -3195,6 +3193,19 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, mediaRevision, visualRevision]);
 
+  // Inline diagram gestures are attached to the persistent preview container,
+  // not to individual rendered images, so content refreshes cannot lose them.
+  useEffect(() => {
+    const container = renderRef.current;
+    if (!container) return;
+    const gestures = attachInlineVisualGestures(container);
+    inlineGesturesRef.current = gestures;
+    return () => {
+      gestures.detach();
+      if (inlineGesturesRef.current === gestures) inlineGesturesRef.current = null;
+    };
+  }, []);
+
   // Dedicated event listener for gear icon & media layout clicks (always attached regardless of fast-path)
   useEffect(() => {
     const container = renderRef.current;
@@ -3203,6 +3214,11 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
     const handleMediaClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
       if (!target) return;
+      if (inlineGesturesRef.current?.consumeClickSuppression(target)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
 
       const openBtn = target.closest('.visual-open-btn') as HTMLElement | null;
       if (openBtn) {
@@ -3643,8 +3659,13 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   // Opening the full-screen viewer dismisses the layout overlay so its
   // high-z panel never blocks viewer controls.
   const openVisualViewer = (id: string) => {
+    emitOverlayOpen();
     setActiveMediaOverlay(null);
     setViewingVisualId(id);
+  };
+  const openMediaOverlay = (media: ActiveMediaTarget) => {
+    emitOverlayOpen();
+    setActiveMediaOverlay(media);
   };
   useEffect(() => {
     if (!activeMediaOverlay || viewingVisualId) return;
@@ -3725,6 +3746,25 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
 
   // Outline / Table of Contents Drawer
   const [isOutlineOpen, setIsOutlineOpen] = useState(false);
+
+  // Keep editor panels mutually exclusive with one another and with the
+  // dashboard. The opening panel is set after this synchronous notification.
+  useEffect(() => {
+    const closeEditorOverlays = () => {
+      setSidebarOpen(false);
+      setSettingsOpen(false);
+      setIsOutlineOpen(false);
+      setIsMathModalOpen(false);
+      setIsImageModalOpen(false);
+      setIsYouTubeModalOpen(false);
+      setIsVisualModalOpen(false);
+      setActiveMediaOverlay(null);
+      setViewingVisualId(null);
+      setIsSearchOpen(false);
+    };
+    window.addEventListener(OVERLAY_OPEN_EVENT, closeEditorOverlays);
+    return () => window.removeEventListener(OVERLAY_OPEN_EVENT, closeEditorOverlays);
+  }, []);
 
   // Markdown Action Feedback
   const [copyFeedback, setCopyFeedback] = useState(false);
@@ -3982,7 +4022,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       if (unrelatedInput) return;
       if (event.altKey && ['arrowup', 'arrowdown'].includes(key)) { event.preventDefault(); handleSelectSection(currentSectionIndexRef.current + (key === 'arrowup' ? -1 : 1)); return; }
       if (!(event.ctrlKey || event.metaKey)) return;
-      if (key === 'f') { event.preventDefault(); setIsSearchOpen(true); setTimeout(() => searchInputRef.current?.focus(), 0); }
+      if (key === 'f') { event.preventDefault(); if (!isSearchOpen) emitOverlayOpen(); setIsSearchOpen(true); setTimeout(() => searchInputRef.current?.focus(), 0); }
       if (isEditing && ['b', 'i', 'm'].includes(key)) {
         event.preventDefault();
         if (key === 'm') wrapSelection('$$\n', '\n$$'); else wrapSelection(key === 'b' ? '**' : '*', key === 'b' ? '**' : '*');
@@ -4909,7 +4949,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
           {/* Outline / TOC Button */}
           <button
             type="button"
-            onClick={() => setIsOutlineOpen(prev => !prev)}
+            onClick={() => { if (!isOutlineOpen) emitOverlayOpen(); setIsOutlineOpen(prev => !prev); }}
             className={cn(
               "px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl border text-xs font-semibold transition-all flex items-center gap-1.5 min-h-[36px]",
               isOutlineOpen ? "bg-accent text-on-accent border-accent font-bold shadow-md shadow-accent/20" : "bg-white/5 border-white/10 text-text/70 hover:text-text hover:bg-white/10"
@@ -4924,6 +4964,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
           <button
             type="button"
             onClick={() => {
+              if (!isSearchOpen) emitOverlayOpen();
               setIsSearchOpen(prev => !prev);
               if (!isSearchOpen) setTimeout(() => searchInputRef.current?.focus(), 50);
             }}
@@ -4956,7 +4997,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -25, scale: 0.95 }}
             transition={{ duration: 0.18 }}
-            className="fixed top-4 left-1/2 -translate-x-1/2 z-[10001] w-[94%] max-w-lg bg-surface/95 backdrop-blur-2xl border border-white/20 rounded-2xl shadow-2xl p-2.5 flex items-center gap-2"
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-[50] w-[94%] max-w-lg bg-surface/95 backdrop-blur-2xl border border-white/20 rounded-2xl shadow-2xl p-2.5 flex items-center gap-2"
           >
             <Search className="w-4 h-4 text-accent shrink-0 ml-1.5" />
             <input
@@ -5025,7 +5066,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       <AnimatePresence>
         {activeMediaOverlay && (
           <div
-            className="fixed inset-0 z-[200] flex items-end sm:items-center justify-center p-4 pointer-events-none"
+            className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-4 pointer-events-none"
           >
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
@@ -5324,7 +5365,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         };
                       }
                     }}
-                    onClick={() => setIsMathModalOpen(prev => !prev)}
+                    onClick={() => { if (!isMathModalOpen) emitOverlayOpen(); setIsMathModalOpen(prev => !prev); }}
                     className={cn(
                       "p-2 min-w-[40px] min-h-[40px] rounded-lg transition-colors flex items-center justify-center font-bold",
                       isMathModalOpen ? "bg-accent text-on-accent font-bold" : "hover:bg-white/10 text-accent"
@@ -5344,7 +5385,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         };
                       }
                     }}
-                    onClick={() => setIsImageModalOpen(true)}
+                    onClick={() => { if (!isImageModalOpen) emitOverlayOpen(); setIsImageModalOpen(true); }}
                     className="p-2 min-w-[40px] min-h-[40px] rounded-lg transition-colors hover:bg-white/10 text-emerald-400 hover:text-emerald-300 flex items-center justify-center"
                     title="Insert Image (Upload or Web Link)"
                   >
@@ -5361,7 +5402,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         };
                       }
                     }}
-                    onClick={() => setIsYouTubeModalOpen(true)}
+                    onClick={() => { if (!isYouTubeModalOpen) emitOverlayOpen(); setIsYouTubeModalOpen(true); }}
                     className="p-2 min-w-[40px] min-h-[40px] rounded-lg transition-colors hover:bg-white/10 text-red-500 hover:text-red-400 flex items-center justify-center"
                     title="Insert YouTube Video"
                   >
@@ -5378,7 +5419,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         };
                       }
                     }}
-                    onClick={() => { pendingVisualAnchorRef.current = captureInsertion(); setIsVisualModalOpen(true); }}
+                    onClick={() => { pendingVisualAnchorRef.current = captureInsertion(); emitOverlayOpen(); setIsVisualModalOpen(true); }}
                     className="relative h-10 min-w-[44px] px-2.5 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] hover:from-white hover:to-[#dde2ea] text-neutral-900 border border-white/50 shadow-md shadow-black/40 flex items-center justify-center transition-all active:scale-95"
                     title="Insert Visual (Code Simulation or Diagram)"
                     aria-label="Insert visual"
@@ -5894,6 +5935,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                     handleRedo();
                   } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
                     e.preventDefault();
+                    if (!isSearchOpen) emitOverlayOpen();
                     setIsSearchOpen(true);
                     setTimeout(() => searchInputRef.current?.focus(), 50);
                   }
@@ -5994,7 +6036,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             isEditing={isEditing}
             searchQuery={isSearchOpen ? searchQuery : ''}
             searchMatchIndex={searchMatchIndex}
-            onSelectMedia={(media) => setActiveMediaOverlay(media)}
+            onSelectMedia={openMediaOverlay}
             onOpenVisual={openVisualViewer}
           />
         )}
@@ -6030,7 +6072,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       <div className="bottom-nav-pill">
         {/* Left: Grid/Hamburger Icon */}
         <button
-          onClick={() => setSidebarOpen(true)}
+          onClick={() => { if (!sidebarOpen) emitOverlayOpen(); setSidebarOpen(true); }}
           title="Open Sections"
         >
           <Menu className="w-6 h-6" />
@@ -6075,7 +6117,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             {isEditing ? <Check className="w-6 h-6" strokeWidth={3} /> : <Edit2 className="w-6 h-6" />}
           </button>
           <button
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => { if (!settingsOpen) emitOverlayOpen(); setSettingsOpen(true); }}
             title="Preferences & Themes"
           >
             <SettingsIcon className="w-6 h-6" />
@@ -6252,14 +6294,14 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setSettingsOpen(false)}
-              className="fixed inset-0 z-[99999] flex items-center justify-center p-4"
+              className="fixed inset-0 z-[150] flex items-center justify-center p-4"
               style={{ background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)' }}
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-sm bg-surface backdrop-blur-[15px] border border-white/10 z-[100000] p-8 rounded-3xl shadow-2xl max-h-[90vh] overflow-y-auto no-scrollbar"
+              className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-sm bg-surface backdrop-blur-[15px] border border-white/10 z-[160] p-8 rounded-3xl shadow-2xl max-h-[90vh] overflow-y-auto no-scrollbar"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between mb-6">
