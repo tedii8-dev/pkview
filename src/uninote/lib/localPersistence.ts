@@ -1,20 +1,30 @@
 /**
  * Durable device storage for Pk-Note.
  *
- * Notes, folders, trash and sync bookkeeping used to live in localStorage (about 5 MB total, synchronous,
- * and the cause of "quota exceeded" errors with many notes). They now live in IndexedDB, which is only
- * limited by free device storage and holds many gigabytes. A synchronous in-memory mirror keeps the
- * original read/write API intact, and writes are coalesced and flushed to IndexedDB transactionally.
- *
- * Small values are additionally mirrored to localStorage so legacy direct readers (settings etc.) keep working.
+ * Notes, folders, trash and sync bookkeeping use IndexedDB with a synchronous
+ * in-memory mirror. When the user explicitly selects a folder vault, the same
+ * values are also written to that folder. Both destinations have independent
+ * retry queues: a successful IndexedDB write must not hide a failed folder
+ * write (and vice versa).
  */
+import {
+  encodeFolderFilePart,
+  getActiveFolderRoot,
+  listFolderFiles,
+  readFolderText,
+  removeFolderFile,
+  writeFolderText,
+} from './folderVault';
+
 const DB_NAME = 'uninote_kv_db';
 const STORE = 'kv';
 const MIRROR_LIMIT = 16 * 1024;
 
 const mem = new Map<string, string>();
 const dirty = new Map<string, string | null>(); // queued for IndexedDB (null = delete)
-const failed = new Map<string, string>(); // IndexedDB write failed; kept in memory
+const failed = new Map<string, string | null>(); // failed IndexedDB writes/deletes
+const folderDirty = new Map<string, string | null>();
+const folderFailed = new Map<string, string | null>();
 let warning: string | null = null;
 let hydrated = false;
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -57,8 +67,49 @@ function lsGet(key: string): string | null { try { return localStorage.getItem(k
 function lsSet(key: string, value: string) {
   try {
     if (value.length <= MIRROR_LIMIT) localStorage.setItem(key, value);
-    else localStorage.removeItem(key); // never leave a stale small copy behind a large value
+    else localStorage.removeItem(key);
   } catch { /* localStorage is only a best-effort mirror now */ }
+}
+
+async function restoreFolderValues(): Promise<void> {
+  const root = getActiveFolderRoot();
+  if (!root) return;
+  let files: string[];
+  try { files = await listFolderFiles(root, 'kv'); }
+  catch { return; }
+  for (const path of files) {
+    if (!path.startsWith('kv/') || path.slice(3).includes('/')) continue;
+    const encoded = path.slice(3);
+    let key: string;
+    try { key = decodeURIComponent(encoded); } catch { continue; }
+    // An explicit browser edit or deletion is newer than the folder copy. In
+    // particular, a tombstone in `dirty` must not resurrect a deleted note.
+    if (!key || mem.has(key) || dirty.has(key) || folderDirty.has(key)) continue;
+    // localStorage is a best-effort compatibility mirror, but it can still be
+    // the only browser copy after an IndexedDB failure. Preserve it and migrate
+    // only the IndexedDB lane; do not overwrite the conflicting folder file.
+    const browserValue = lsGet(key);
+    if (browserValue !== null) {
+      mem.set(key, browserValue);
+      dirty.set(key, browserValue);
+      continue;
+    }
+    try {
+      const value = await readFolderText(root, `kv/${encoded}`);
+      if (value !== null) {
+        // Migrate a folder-only value into IndexedDB as well. The folder remains
+        // the write-through copy; no existing browser value is overwritten here.
+        mem.set(key, value);
+        dirty.set(key, value);
+      }
+    } catch { /* Keep the rest of the vault readable. */ }
+  }
+}
+
+/** Import folder-only values after a folder is explicitly activated. */
+export async function hydrateFolderVaultValues(): Promise<void> {
+  await restoreFolderValues();
+  if (dirty.size || folderDirty.size) await flush();
 }
 
 /** Load the whole durable store into memory. Must complete before the app renders. */
@@ -82,7 +133,8 @@ export async function hydrateLocalStore(): Promise<void> {
   } catch {
     reportStorageFailure('Device storage could not be opened. Notes will only be kept for this session. Export a backup.');
   }
-  // One-time migration of everything the old localStorage-based build kept (nothing is deleted before commit).
+  // One-time migration of everything the old localStorage-based build kept
+  // (nothing is deleted before commit).
   try {
     const legacyKeys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -93,8 +145,8 @@ export async function hydrateLocalStore(): Promise<void> {
       const value = lsGet(key);
       if (value !== null && !mem.has(key)) { mem.set(key, value); dirty.set(key, value); }
     }
-    if (dirty.size) await flush();
   } catch { /* Ignore – the memory copy is still valid. */ }
+  await hydrateFolderVaultValues();
   hydrated = true;
   window.addEventListener('pagehide', () => { void flush(); });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') void flush(); });
@@ -105,37 +157,81 @@ function scheduleFlush() {
   flushTimer = setTimeout(() => { flushTimer = null; void flush(); }, 120);
 }
 
+async function writeIndexedDbBatch(batch: Map<string, string | null>): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE, 'readwrite');
+    const store = tx.objectStore(STORE);
+    for (const [key, value] of batch) { if (value === null) store.delete(key); else store.put(value, key); }
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('Device storage write failed'));
+  });
+  for (const key of batch.keys()) failed.delete(key);
+}
+
+async function writeFolderBatch(batch: Map<string, string | null>, root: any): Promise<void> {
+  // File System Access writes are deliberately sequential. This avoids a large
+  // burst of writable streams and preserves the order of note edits.
+  for (const [key, value] of batch) {
+    const path = `kv/${encodeFolderFilePart(key)}`;
+    if (value === null) await removeFolderFile(root, path);
+    else await writeFolderText(root, path, value);
+  }
+  for (const key of batch.keys()) folderFailed.delete(key);
+}
+
+function retainFailure(
+  target: Map<string, string | null>,
+  batch: Map<string, string | null>,
+  pending: Map<string, string | null>,
+) {
+  for (const [key, value] of batch) {
+    // A newer edit/delete in this destination supersedes an older failure.
+    // The other destination has its own queue and must not suppress this one.
+    if (!pending.has(key)) target.set(key, value);
+  }
+}
+
 export function flush(): Promise<void> {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-  if (flushing) return flushing.then(() => (dirty.size ? flush() : undefined));
-  if (!dirty.size) return Promise.resolve();
-  const batch = new Map(dirty);
+  if (flushing) return flushing.then(() => (dirty.size || folderDirty.size ? flush() : undefined));
+  if (!dirty.size && !folderDirty.size) return Promise.resolve();
+  const idbBatch = new Map(dirty);
+  const folderBatch = new Map(folderDirty);
   dirty.clear();
+  folderDirty.clear();
+  const root = getActiveFolderRoot();
   flushing = (async () => {
-    try {
-      const db = await openDb();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE, 'readwrite');
-        const store = tx.objectStore(STORE);
-        for (const [key, value] of batch) { if (value === null) store.delete(key); else store.put(value, key); }
-        tx.oncomplete = () => resolve();
-        tx.onerror = tx.onabort = () => reject(tx.error || new Error('Device storage write failed'));
-      });
-      for (const key of batch.keys()) failed.delete(key);
-      if (!failed.size && warning) { warning = null; emit(); }
-    } catch {
-      for (const [key, value] of batch) if (value !== null) failed.set(key, value);
-      reportStorageFailure('Your device storage is full or blocked. Latest changes remain in this tab only. Free some space, then tap “Retry saving”.');
-    } finally {
-      flushing = null;
+    if (idbBatch.size) {
+      try { await writeIndexedDbBatch(idbBatch); }
+      catch {
+        retainFailure(failed, idbBatch, dirty);
+        reportStorageFailure('Your device storage is full or blocked. Latest changes remain in this tab only. Free some space, then tap “Retry saving”.');
+      }
     }
-  })();
+    if (folderBatch.size) {
+      if (!root) {
+        // Do not silently drop a folder operation if the selected handle was
+        // cleared while a flush was in flight.
+        for (const [key, value] of folderBatch) if (!folderDirty.has(key)) folderDirty.set(key, value);
+      } else {
+        try { await writeFolderBatch(folderBatch, root); }
+        catch {
+          retainFailure(folderFailed, folderBatch, folderDirty);
+          reportStorageFailure('The selected folder could not be updated. Your browser copy is safe; reconnect the folder or download a backup before closing.');
+        }
+      }
+    }
+    if (!failed.size && !folderFailed.size && !dirty.size && !folderDirty.size && warning) {
+      warning = null;
+      emit();
+    }
+  })().finally(() => { flushing = null; });
   return flushing;
 }
 
 export function readLocalValue(key: string): string | null {
   if (mem.has(key)) return mem.get(key)!;
-  // Not in the durable store yet: pick up a legacy localStorage value and migrate it.
   const legacy = lsGet(key);
   if (legacy !== null) { mem.set(key, legacy); dirty.set(key, legacy); scheduleFlush(); }
   return legacy;
@@ -144,22 +240,25 @@ export function readLocalValue(key: string): string | null {
 export function writeLocalValue(key: string, value: string): boolean {
   mem.set(key, value);
   dirty.set(key, value);
+  if (getActiveFolderRoot()) folderDirty.set(key, value);
   lsSet(key, value);
   scheduleFlush();
-  return failed.size === 0;
+  return failed.size === 0 && folderFailed.size === 0;
 }
 
 export function removeLocalValue(key: string) {
   mem.delete(key);
   dirty.set(key, null);
+  if (getActiveFolderRoot()) folderDirty.set(key, null);
   try { localStorage.removeItem(key); } catch { /* noop */ }
   scheduleFlush();
 }
 
 export function retryPendingWrites(): boolean {
-  for (const [key, value] of failed) dirty.set(key, value);
+  for (const [key, value] of failed) if (!dirty.has(key)) dirty.set(key, value);
+  for (const [key, value] of folderFailed) if (!folderDirty.has(key)) folderDirty.set(key, value);
   void flush();
-  return failed.size === 0;
+  return failed.size === 0 && folderFailed.size === 0;
 }
 
 /** Include every durable key so account isolation never misses data. */
@@ -169,7 +268,7 @@ export function listLocalKeys(): string[] {
   return [...keys];
 }
 
-export const hasPendingLocalWrites = () => failed.size > 0;
+export const hasPendingLocalWrites = () => failed.size > 0 || folderFailed.size > 0 || dirty.size > 0 || folderDirty.size > 0;
 
 /* ---------- Device storage permission & usage ---------- */
 
@@ -191,7 +290,7 @@ export async function getStorageStatus(): Promise<StorageStatus> {
   return { supported: true, persisted, usage, quota };
 }
 
-/** Ask the browser/OS to never evict Pk-Note's data (the "use my device storage" permission). */
+/** Ask the browser/OS to never evict Pk-Note's data. */
 export async function requestPersistentStorage(): Promise<boolean> {
   try {
     if (!navigator.storage?.persist) return false;

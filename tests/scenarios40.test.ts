@@ -77,10 +77,9 @@ describe('code variety: detection', () => {
     const prepared = await prepareVisualBlob({ text: src });
     const doc = await prepared.blob.text();
     expect(doc).toContain('<\\/script>');
-    // The harness has four closing tags: setup, user chunk, bridge, and the
-    // document-writer runtime. The in-string closer remains escaped, so it
-    // cannot break out of the user script block.
-    expect((doc.match(/<\/script>/g) || []).length).toBe(4);
+    // The harness has three closing tags: setup, user chunk, and bridge.
+    // The in-string closer remains escaped, so it cannot break out.
+    expect((doc.match(/<\/script>/g) || []).length).toBe(3);
   });
   it('08 JS with localStorage use → in-memory shim present in harness', async () => {
     const prepared = await prepareVisualBlob({ text: "localStorage.setItem('k','v'); console.log(localStorage.getItem('k'));" });
@@ -393,11 +392,11 @@ describe('sanitizer security', () => {
     const out = sanitizeNoteHtml('<img src="x.png" onerror="alert(1)">');
     expect(out).not.toContain('onerror');
   });
-  it('49 visual iframe sandbox can never gain allow-same-origin', () => {
+  it('49 an unowned visual iframe is removed instead of gaining sandbox privileges', () => {
     const out = sanitizeNoteHtml(`<iframe data-visual-id="${FID}" src="blob:http://localhost/abc" sandbox="allow-scripts allow-same-origin allow-modals"></iframe>`);
-    expect(out).toContain('sandbox="allow-scripts"');
+    expect(out).not.toContain('<iframe');
     expect(out).not.toContain('allow-same-origin');
     expect(out).not.toContain('allow-modals');
-    expect(out).toContain('pointer-lock');
+    expect(out).not.toContain('pointer-lock');
   });
 });

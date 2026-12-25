@@ -19,6 +19,21 @@ interface VisualViewerProps {
   onClose: () => void;
 }
 
+type PointerId = number | string;
+type PointerSample = { x: number; y: number; bridged: boolean };
+type PinchState = { distance: number; center: { x: number; y: number } };
+const clampScale = (value: number) => Math.min(6, Math.max(0.25, value));
+
+/** Convert coordinates local to a transformed iframe into parent viewport pixels. */
+const iframePoint = (frame: HTMLIFrameElement, x: number, y: number) => {
+  const rect = frame.getBoundingClientRect();
+  const layoutWidth = frame.offsetWidth || frame.clientWidth;
+  const layoutHeight = frame.offsetHeight || frame.clientHeight;
+  const scaleX = layoutWidth > 0 && rect.width > 0 ? rect.width / layoutWidth : 1;
+  const scaleY = layoutHeight > 0 && rect.height > 0 ? rect.height / layoutHeight : 1;
+  return { x: rect.left + x * scaleX, y: rect.top + y * scaleY };
+};
+
 export const VisualViewer: React.FC<VisualViewerProps> = ({ visualId, onClose }) => (
   <AnimatePresence>
     {visualId && <VisualViewerInner key={visualId} visualId={visualId} onClose={onClose} />}
@@ -27,6 +42,7 @@ export const VisualViewer: React.FC<VisualViewerProps> = ({ visualId, onClose })
 
 const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = ({ visualId, onClose }) => {
   const [record, setRecord] = useState<VisualRecord | null>(null);
+  const [originalRecord, setOriginalRecord] = useState<VisualRecord | null>(null);
   const [failed, setFailed] = useState(false);
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
@@ -40,19 +56,24 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const blobUrlRef = useRef('');
-  const recForceHtmlRef = useRef(false);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const pointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const pinchRef = useRef<number | null>(null);
+  const pointersRef = useRef(new Map<PointerId, PointerSample>());
+  const pinchRef = useRef<PinchState | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     const id = String(visualId || '').toLowerCase();
+    if (blobUrlRef.current) { URL.revokeObjectURL(blobUrlRef.current); blobUrlRef.current = ''; }
+    // The outer component keys this inner component by visualId, so a new ID
+    // remounts with fresh state. Avoid synchronous setState cascades here.
     // Hydrate from the cloud vault too: a visual opened on a second device
     // must resolve through the same fallback the preview uses, not fail cold.
     void hydrateVisuals(id).catch(() => undefined).then(() => getLocalVisualRecord(id)).then(async rec => {
       if (cancelled) return;
       if (!rec || rec.blob.size === 0) { setFailed(true); return; }
+      // Keep the exact stored bytes for Source and Download. Repairs below are
+      // only a display representation and must never replace the original.
+      const original = rec;
       const repaired = await repairVisualBlob(rec.blob, rec.mime, rec.sourceKind).catch(() => null);
       if (repaired && !cancelled) rec = { ...rec, blob: repaired.blob, mime: repaired.mime, kind: repaired.kind, sourceKind: repaired.sourceKind };
       if (cancelled) return;
@@ -75,10 +96,19 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
           }
         } catch { /* keep the SVG record as-is */ }
       }
+      if (rec.mime === 'text/html') {
+        try {
+          const source = await rec.blob.text();
+          const display = injectVisualBridge(source);
+          if (display !== source) rec = { ...rec, blob: new Blob([display], { type: 'text/html' }) };
+        } catch { /* Keep the exact display Blob if it cannot be read. */ }
+      }
+      if (cancelled) return;
       // Create the object URL in state (never during render): a URL minted in
       // useMemo can be revoked by an effect cleanup while the DOM still uses it.
       const url = URL.createObjectURL(rec.blob);
       blobUrlRef.current = url;
+      setOriginalRecord(original);
       setRecord(rec);
       setBlobUrl(url);
     }).catch(() => { if (!cancelled) setFailed(true); });
@@ -88,25 +118,87 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     };
   }, [visualId]);
 
+  const beginPointer = useCallback((id: PointerId, x: number, y: number, bridged: boolean) => {
+    pointersRef.current.set(id, { x, y, bridged });
+    if (pointersRef.current.size === 2) {
+      const [a, b] = [...pointersRef.current.values()];
+      pinchRef.current = {
+        distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+        center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      };
+    } else if (pointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+  }, []);
+
+  const movePointer = useCallback((id: PointerId, x: number, y: number) => {
+    const previous = pointersRef.current.get(id);
+    if (!previous) return;
+    pointersRef.current.set(id, { ...previous, x, y });
+    if (pointersRef.current.size >= 2) {
+      const [a, b] = [...pointersRef.current.values()];
+      const distance = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+      const center = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const pinch = pinchRef.current;
+      if (!pinch) {
+        pinchRef.current = { distance, center };
+        return;
+      }
+      const ratio = distance / Math.max(1, pinch.distance);
+      setScale(value => clampScale(value * ratio));
+      setOffset(value => ({
+        x: value.x + center.x - pinch.center.x,
+        y: value.y + center.y - pinch.center.y,
+      }));
+      pinchRef.current = { distance, center };
+      return;
+    }
+    if (pointersRef.current.size === 1) {
+      setOffset(value => ({ x: value.x + x - previous.x, y: value.y + y - previous.y }));
+    }
+  }, []);
+
+  const endPointer = useCallback((id: PointerId) => {
+    pointersRef.current.delete(id);
+    if (pointersRef.current.size < 2) pinchRef.current = null;
+  }, []);
+
   // Zoom gestures from inside the simulation (bridge script postMessages).
-  // Only messages from OUR iframe contentWindow are honoured.
+  // Only messages from OUR iframe contentWindow are honoured. Pointer messages
+  // are needed because events inside a sandboxed iframe never bubble to the
+  // parent stage; the iframe bridge captures the active pointer and forwards it.
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
-      if (iframeRef.current && e.source !== iframeRef.current.contentWindow) return;
-      const d = e.data as { __pkVisualBridge?: number; type?: string; deltaY?: number; ctrlKey?: boolean; message?: string } | null;
+      const frame = iframeRef.current;
+      if (!frame || e.source !== frame.contentWindow) return;
+      const d = e.data as {
+        __pkVisualBridge?: number; type?: string; deltaY?: number; ctrlKey?: boolean;
+        message?: string; pointerId?: number; x?: number; y?: number;
+      } | null;
       if (!d || d.__pkVisualBridge !== 1) return;
       if (d.type === 'runtime-error' && typeof d.message === 'string') {
-        setRuntimeError(d.message);
-      } else if (d.type === 'wheel' && typeof d.deltaY === 'number') {
-        const factor = d.ctrlKey ? (d.deltaY < 0 ? 1.12 : 1 / 1.12) : (d.deltaY < 0 ? 1.08 : 1 / 1.08);
-        setScale(prev => Math.min(6, Math.max(0.25, prev * factor)));
+        setRuntimeError(d.message.slice(0, 400));
+      } else if (d.type === 'wheel' && Number.isFinite(d.deltaY)) {
+        const delta = d.deltaY!;
+        if (delta === 0) return;
+        const factor = d.ctrlKey ? (delta < 0 ? 1.12 : 1 / 1.12) : (delta < 0 ? 1.08 : 1 / 1.08);
+        setScale(prev => clampScale(prev * factor));
       } else if (d.type === 'dblclick') {
         setScale(prev => (prev > 1.5 ? 1 : 2));
+      } else if ((d.type?.startsWith('pointer') || d.type === 'lostpointercapture')
+        && Number.isFinite(d.pointerId) && Number.isFinite(d.x) && Number.isFinite(d.y)) {
+        // Pointer IDs are only unique within their document. Keep iframe and
+        // stage captures in separate lanes so a handoff cannot merge fingers.
+        const id = `iframe:${d.pointerId}`;
+        const point = iframePoint(frame, d.x!, d.y!);
+        if (d.type === 'pointerdown') beginPointer(id, point.x, point.y, true);
+        else if (d.type === 'pointermove') movePointer(id, point.x, point.y);
+        else if (d.type === 'pointerup' || d.type === 'pointercancel' || d.type === 'lostpointercapture') endPointer(id);
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, []);
+  }, [beginPointer, movePointer, endPointer]);
 
   useEffect(() => {
     if (!visualId) return;
@@ -142,52 +234,52 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     return () => stage.removeEventListener('wheel', onWheel);
   }, [visualId, showSource]);
 
-  const clampScale = (value: number) => Math.min(6, Math.max(0.25, value));
-  const resetView = useCallback(() => { setScale(1); setOffset({ x: 0, y: 0 }); }, []);
+  const resetView = useCallback(() => {
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
+  }, []);
 
-  const onPointerDown = (e: React.PointerEvent) => {
-    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointersRef.current.size === 2) {
-      const [a, b] = [...pointersRef.current.values()];
-      pinchRef.current = Math.hypot(a.x - b.x, a.y - b.y);
-    }
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    beginPointer(e.pointerId, e.clientX, e.clientY, false);
+    // Capture on the stage, not e.target. An image, SVG, or other child can
+    // otherwise retain the pointer and starve the stage's move/up handlers.
+    try { stageRef.current?.setPointerCapture(e.pointerId); } catch { /* pointer may already be captured by the iframe */ }
   };
-  const onPointerMove = (e: React.PointerEvent) => {
-    const prev = pointersRef.current.get(e.pointerId);
-    if (!prev) return;
-    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointersRef.current.size === 2 && pinchRef.current) {
-      const [a, b] = [...pointersRef.current.values()];
-      const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      if (dist > 0) setScale(s => clampScale(s * (dist / pinchRef.current!)));
-      pinchRef.current = dist;
-      return;
-    }
-    if (pointersRef.current.size === 1) {
-      setOffset(o => ({ x: o.x + (e.clientX - prev.x), y: o.y + (e.clientY - prev.y) }));
-    }
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    movePointer(e.pointerId, e.clientX, e.clientY);
   };
-  const onPointerUp = (e: React.PointerEvent) => {
-    pointersRef.current.delete(e.pointerId);
-    if (pointersRef.current.size < 2) pinchRef.current = null;
+  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    endPointer(e.pointerId);
+    try {
+      if (stageRef.current?.hasPointerCapture(e.pointerId)) stageRef.current.releasePointerCapture(e.pointerId);
+    } catch { /* capture may already have been released */ }
   };
 
   const hasTextSource = !record?.mime.startsWith('image/') || record.mime === 'image/svg+xml';
   const toggleSource = async () => {
-    if (!showSource && record && hasTextSource && sourceText === null) {
-      const text = record.sourceText ?? await record.blob.text().catch(() => '');
+    const sourceRecord = originalRecord || record;
+    if (!showSource && sourceRecord && hasTextSource && sourceText === null) {
+      const text = sourceRecord.sourceText ?? await sourceRecord.blob.text().catch(() => '');
       setSourceText(text);
     }
     setShowSource(v => !v);
   };
 
   const download = () => {
-    if (!record || !blobUrl) return;
+    const original = originalRecord || record;
+    if (!original) return;
+    // Download the exact content-addressed bytes, not a repaired display blob.
+    const url = URL.createObjectURL(original.blob);
     const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = record.filename || `${record.title.replace(/[^\w-]+/g, '-').toLowerCase() || 'visual'}.${(record.id.split('.').pop() || 'html')}`;
+    a.href = url;
+    a.download = original.filename || `${original.title.replace(/[^\w-]+/g, '-').toLowerCase() || 'visual'}.${(original.id.split('.').pop() || 'html')}`;
+    document.body.appendChild(a);
     a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const toggleFullscreen = async () => {
@@ -197,16 +289,23 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     } catch { /* fullscreen is an enhancement; ignore refusal */ }
   };
 
-  // Switching a broken SVG to the HTML-diagram fallback mints a new blob URL;
-  // revoke the previous one so we never leak object URLs while the viewer is up.
-  useEffect(() => {
-    if (!recForceHtmlRef.current || !record || record.mime !== 'text/html') return;
-    const url = URL.createObjectURL(record.blob);
-    blobUrlRef.current = url;
-    setBlobUrl(url);
-    recForceHtmlRef.current = false;
-    return () => { URL.revokeObjectURL(url); };
-  }, [record]);
+  const openAsHtmlDiagram = async () => {
+    const sourceRecord = originalRecord || record;
+    if (!sourceRecord || sourceRecord.mime !== 'image/svg+xml') return;
+    try {
+      const source = await sourceRecord.blob.text();
+      const html = injectVisualBridge(`<!doctype html><html><head><style>html,body{margin:0;background:#0c0c0e;display:flex;align-items:center;justify-content:center;min-height:100vh}svg{max-width:100%;max-height:100vh}</style></head><body>${source}</body></html>`);
+      const next = { ...record!, blob: new Blob([html], { type: 'text/html' }), mime: 'text/html', kind: 'simulation' as const };
+      const url = URL.createObjectURL(next.blob);
+      const previous = blobUrlRef.current;
+      blobUrlRef.current = url;
+      setRecord(next);
+      setBlobUrl(url);
+      setSvgDiagnostic(null);
+      setFrameState('loading');
+      if (previous && previous !== url) URL.revokeObjectURL(previous);
+    } catch { /* keep the original diagnostic available */ }
+  };
 
   const isSimulation = record?.kind === 'simulation' || record?.mime === 'text/html';
   const kindLabel = record?.sourceKind === 'js' ? 'JavaScript simulation'
@@ -256,11 +355,15 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
             {/* Stage */}
             <div
               ref={stageRef}
+              data-testid="visual-gesture-stage"
               className="relative flex-1 min-h-0 overflow-hidden touch-none select-none cursor-grab active:cursor-grabbing"
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
               onPointerCancel={onPointerUp}
+              onLostPointerCapture={onPointerUp}
+              onContextMenu={event => event.preventDefault()}
+              onDragStart={event => event.preventDefault()}
               onDoubleClick={() => setScale(s => (s > 1.5 ? 1 : 2))}
             >
               {failed && (
@@ -290,7 +393,8 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                         allowFullScreen
                         onLoad={() => setFrameState('ready')}
                         onError={() => setFrameState('error')}
-                        className="block w-full h-full min-h-[240px] rounded-2xl border border-white/15 bg-[#0c0c0e] shadow-2xl pointer-events-auto"
+                        className="block w-full h-full min-h-[240px] rounded-2xl border border-white/15 bg-[#0c0c0e] shadow-2xl pointer-events-auto touch-none"
+                        style={{ touchAction: 'none' }}
                       />
                     ) : (
                       // eslint-disable-next-line @next/next/no-img-element -- blob: URL from the local vault; next/image cannot optimise it
@@ -334,15 +438,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                       <p className="text-text font-semibold">This visual could not be displayed.</p>
                       <p className="text-text/50 text-sm max-w-sm">{svgDiagnostic || 'The stored file may be damaged. Use the Source button above to inspect it, or re-insert the visual.'}</p>
                       {svgDiagnostic && (
-                        <button type="button" className="mt-1 px-3 py-1.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-xs text-violet-200" onClick={() => {
-                          void record.blob.text().then(source => {
-                            const html = injectVisualBridge(`<!doctype html><html><head><style>html,body{margin:0;background:#0c0c0e;display:flex;align-items:center;justify-content:center;min-height:100vh}svg{max-width:100%;max-height:100vh}</style></head><body>${source}</body></html>`);
-                            recForceHtmlRef.current = true;
-                            setRecord({ ...record, blob: new Blob([html], { type: 'text/html' }), mime: 'text/html', kind: 'simulation' });
-                            setSvgDiagnostic(null);
-                            setFrameState('loading');
-                          }).catch(() => undefined);
-                        }}>Open as HTML diagram instead</button>
+                        <button type="button" className="mt-1 px-3 py-1.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/40 text-xs text-violet-200" onClick={() => void openAsHtmlDiagram()}>Open as HTML diagram instead</button>
                       )}
                     </div>
                   )}

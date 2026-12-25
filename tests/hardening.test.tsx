@@ -112,12 +112,12 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
     expect(await repaired!.blob.text()).toContain('__pkVisualBridge');
   });
 
-  it('keeps the write.js diagram visible and upgrades saved runtimes once', async () => {
+  it('keeps native document.write semantics and upgrades only the bridge once', async () => {
     const prepared = await prepareVisualBlob({ text: WRITE_DIAGRAM });
     const html = await prepared.blob.text();
-    expect(html).toContain('__pkSafeDocumentWriter');
-    expect(html).toContain("replaceMethod('write'");
-    expect(html).toContain('__pk_document_output');
+    expect(html).not.toContain('__pkSafeDocumentWriter');
+    expect(html).toContain('document.write(');
+    expect(html).toContain('__pkVisualBridge');
     expect(injectVisualBridge(html)).toBe(html);
 
     const legacy = wrapJsAsHtml('document.write(\'<p>Legacy</p>\');');
@@ -125,17 +125,16 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
     expect(repaired).not.toBeNull();
     expect(repaired!.sourceKind).toBe('js');
     const upgraded = await repaired!.blob.text();
-    expect(upgraded).toContain('__pkSafeDocumentWriter');
+    expect(upgraded).not.toContain('__pkSafeDocumentWriter');
     expect(upgraded).toContain('__pkVisualBridge');
     expect(await repairVisualBlob(new Blob([upgraded], { type: 'text/html' }), 'text/html')).toBeNull();
 
-    // Ordinary HTML keeps native document.write semantics; only the generated
-    // JavaScript harness needs the visibility shim.
+    // Ordinary HTML and generated JavaScript both retain native document.write.
     const ordinary = htmlDoc('<script>document.write(\'<p>HTML</p>\');</script>');
     expect(injectVisualBridge(ordinary)).not.toContain('__pkSafeDocumentWriter');
   });
 
-  it('routes write.js output into the harness output container', async () => {
+  it('leaves write.js output under native browser document semantics', async () => {
     const virtualConsole = new VirtualConsole();
     const dom = new JSDOM(injectVisualBridge(wrapJsAsHtml(WRITE_DIAGRAM)), {
       runScripts: 'dangerously',
@@ -154,9 +153,8 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
         if (dom.window.document.readyState === 'complete') resolve();
         else dom.window.addEventListener('load', () => resolve(), { once: true });
       });
-      const output = dom.window.document.getElementById('__pk_document_output');
-      expect(output?.textContent).toContain('Write diagram');
-      expect(output?.firstElementChild?.tagName).toBe('DIV');
+      expect(dom.window.document.body.textContent).toContain('Write diagram');
+      expect(dom.window.document.getElementById('__pk_document_output')).toBeNull();
     } finally {
       dom.window.close();
     }
@@ -193,7 +191,8 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
           reader.readAsText(served);
         });
       }
-      expect(servedText).toContain('__pkSafeDocumentWriter');
+      expect(servedText).toContain('__pkVisualBridge');
+      expect(servedText).not.toContain('__pkSafeDocumentWriter');
       expect(resolveLocalVisual(id)).toMatch(/^blob:/);
     } finally {
       createUrl.mockRestore();

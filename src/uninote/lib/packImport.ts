@@ -34,6 +34,62 @@ export interface PackEntryFile {
   blob: Blob;
 }
 
+export interface ExtractedPackEntries {
+  entries: PackEntryFile[];
+  skipped: { path: string; reason: string }[];
+}
+
+/**
+ * Read a ZIP without inflating the whole archive at once. JSZip has already
+ * parsed its central directory; use those declared sizes to fail closed or
+ * skip oversized entries before calling async('blob'). The actual Blob size is
+ * checked again because archive metadata can be malformed.
+ */
+export async function extractPackEntries(zip: JSZip): Promise<ExtractedPackEntries> {
+  const all = Object.values(zip.files).filter(entry => !entry.dir);
+  if (all.length > PACK_MAX_ENTRIES) {
+    throw new Error(`Study pack has more than ${PACK_MAX_ENTRIES} files. Split it into smaller packs.`);
+  }
+  const candidates: typeof all = [];
+  const skipped: { path: string; reason: string }[] = [];
+  let declaredTotal = 0;
+  for (const entry of all) {
+    const path = normalizePackPath(entry.name);
+    if (!path) { skipped.push({ path: entry.name, reason: 'Unsafe path rejected' }); continue; }
+    if (isJunk(path)) continue;
+    const declared = (entry as any)._data?.uncompressedSize;
+    if (typeof declared !== 'number' || !Number.isFinite(declared) || declared < 0) {
+      throw new Error('ZIP entry sizes are unavailable. Re-compress the archive before importing it.');
+    }
+    if (declared > PACK_MAX_FILE_BYTES) {
+      skipped.push({ path, reason: 'Exceeds the 25 MB per-file limit' });
+      continue;
+    }
+    if (declaredTotal + declared > PACK_MAX_TOTAL_BYTES) {
+      throw new Error('Study pack expands beyond 100 MB; split it into smaller packs.');
+    }
+    declaredTotal += declared;
+    candidates.push(entry);
+  }
+  const entries: PackEntryFile[] = [];
+  let actualTotal = 0;
+  // Sequential extraction bounds peak memory and avoids hundreds of simultaneous
+  // decompression jobs on mobile devices.
+  for (const entry of candidates) {
+    const blob = await entry.async('blob');
+    if (blob.size > PACK_MAX_FILE_BYTES) {
+      skipped.push({ path: entry.name, reason: 'Exceeds the 25 MB per-file limit' });
+      continue;
+    }
+    actualTotal += blob.size;
+    if (actualTotal > PACK_MAX_TOTAL_BYTES) {
+      throw new Error('Study pack expands beyond 100 MB; split it into smaller packs.');
+    }
+    entries.push({ path: entry.name, blob });
+  }
+  return { entries, skipped };
+}
+
 export interface PendingPackVisual {
   id: string;
   prepared: PreparedVisual;
@@ -47,7 +103,8 @@ export interface PackImportPlan {
   imported: string[];
   skipped: { path: string; reason: string }[];
   /** Visuals are NOT persisted during planning; the caller registers them
-   *  only after the folder+note save succeeds (no orphaned blobs). */
+   *  before committing the folder+note so a storage failure cannot leave
+   *  a note pointing at missing content. */
   pendingVisuals: PendingPackVisual[];
   /** Deck images remain data URLs until the caller migrates them to the media vault. */
   pendingImages: PendingDeckImage[];
@@ -67,7 +124,7 @@ const naturalCompare = (a: string, b: string) =>
 /** Normalise a zip entry path; return null when the path is unsafe. */
 export function normalizePackPath(raw: string): string | null {
   const slashed = (raw || '').replace(/\\/g, '/');
-  if (!slashed || slashed.startsWith('/') || /^[a-zA-Z]:/.test(slashed)) return null;
+  if (!slashed || slashed.includes('\0') || slashed.startsWith('/') || /^[a-zA-Z]:/.test(slashed)) return null;
   const parts = slashed.split('/').filter(part => part !== '' && part !== '.');
   if (parts.some(part => part === '..')) return null;
   return parts.join('/');
@@ -279,6 +336,23 @@ export async function planPackImport(
 
   const consumed = new Set<string>(['pack.json', ...notePaths]);
   const pendingVisuals: PendingPackVisual[] = [];
+  const codeBlocks: string[] = [];
+  const codeFiles = new Set<string>();
+  const appendCodeBlock = async (
+    spec: { file: string; language?: string; title?: string },
+    entry: PackEntryFile,
+  ) => {
+    if (codeFiles.has(spec.file)) return;
+    codeFiles.add(spec.file);
+    let text = await entry.blob.text().catch(() => '');
+    if (text.length > MAX_CODE_CHARS) {
+      text = `${text.slice(0, MAX_CODE_CHARS)}\n… (truncated at 200 KB for display — see the file inside the ZIP)`;
+    }
+    const language = spec.language || classifyByName(spec.file, entry.blob.type)?.language || extensionOf(spec.file) || 'text';
+    codeBlocks.push(fencedCodeBlock(text, language, spec.title || ''));
+    consumed.add(spec.file);
+    imported.push(spec.file);
+  };
   for (const spec of visualSpecs) {
     const entry = byPath.get(spec.file);
     if (!entry) { skipped.push({ path: spec.file, reason: 'Listed in pack.json but missing from the ZIP' }); continue; }
@@ -287,6 +361,12 @@ export async function planPackImport(
     const folderDir = visualFolderEntry.has(ownerDir) ? ownerDir : null;
     const classified = folderDir !== null ? null : classifyByName(spec.file, entry.blob.type);
     if (folderDir === null && !classified) { skipped.push({ path: spec.file, reason: 'Unsupported visual type' }); continue; }
+    if (folderDir === null && classified!.sourceKind === 'code') {
+      // Non-browser languages are still useful study material. Preserve them
+      // as readable source rather than silently dropping the file.
+      await appendCodeBlock({ file: spec.file, language: classified!.language, title: spec.title }, entry);
+      continue;
+    }
     try {
       if (folderDir !== null || classified!.sourceKind === 'image' || classified!.runnable) {
         // Raster diagrams/graphs and bundled multi-file folders ride the
@@ -320,18 +400,10 @@ export async function planPackImport(
   }
 
   // ---- code section ------------------------------------------------------------
-  const codeBlocks: string[] = [];
   for (const spec of codeSpecs) {
     const entry = byPath.get(spec.file);
     if (!entry) { skipped.push({ path: spec.file, reason: 'Listed in pack.json but missing from the ZIP' }); continue; }
-    consumed.add(spec.file);
-    let text = await entry.blob.text().catch(() => '');
-    if (text.length > MAX_CODE_CHARS) {
-      text = `${text.slice(0, MAX_CODE_CHARS)}\n… (truncated at 200 KB for display — see the file inside the ZIP)`;
-    }
-    const language = spec.language || classifyByName(spec.file, entry.blob.type)?.language || extensionOf(spec.file) || 'text';
-    codeBlocks.push(fencedCodeBlock(text, language, spec.title || ''));
-    imported.push(spec.file);
+    await appendCodeBlock(spec, entry);
   }
 
   if (unplacedVisuals.length) {

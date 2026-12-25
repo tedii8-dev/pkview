@@ -10,6 +10,10 @@
  */
 import { reportStorageFailure } from './localPersistence';
 import {
+  folderBlobPath, folderMetadataPath, getActiveFolderRoot,
+  writeFolderBlob, writeFolderJson,
+} from './folderVault';
+import {
   getVisualReferences, isVisualId, EXT_BY_MIME, repairVisualBlob,
   type PreparedVisual, type VisualKind, type VisualSourceKind,
 } from './visualMarker';
@@ -44,6 +48,10 @@ const resolved = new Map<string, VisualMeta>();
 // URL can be recreated SYNCHRONOUSLY during render. Without this, evicting a
 // URL while its note is open yields `<img src="">` → a permanent broken visual.
 const blobCache = new Map<string, { blob: Blob; meta: VisualMeta }>();
+// Some browser/test Blob realms cannot be structured-cloned by IndexedDB.
+// Keep the complete record as a session fallback; never invent bytes when both
+// IndexedDB and this cache are unreadable.
+const recordCache = new Map<string, VisualRecord>();
 const resolving = new Map<string, Promise<VisualMeta | null>>();
 const listeners = new Set<() => void>();
 let revision = 0;
@@ -157,7 +165,12 @@ function cacheResolved(id: string, meta: VisualMeta, blob?: Blob) {
   }
 }
 
+const isReadableBlob = (value: unknown): value is Blob => Boolean(value
+  && typeof (value as Blob).size === 'number'
+  && typeof (value as Blob).slice === 'function');
+
 async function putRecord(record: VisualRecord): Promise<void> {
+  recordCache.set(record.id, record);
   const write = async () => {
     const db = await openVault();
     await new Promise<void>((resolve, reject) => {
@@ -167,12 +180,25 @@ async function putRecord(record: VisualRecord): Promise<void> {
       tx.onabort = tx.onerror = () => reject(tx.error || new Error('Visual transaction failed'));
     });
   };
-  try { await write(); }
-  catch (error) {
-    if (!isMissingStore(error)) throw error;
-    database = undefined;
-    await write();
-  }
+  const root = getActiveFolderRoot();
+  let indexedError: unknown = null;
+  let folderError: unknown = null;
+  const folderWrite = root ? (async () => {
+    await writeFolderBlob(root, folderBlobPath('visuals', record.id), record.blob);
+    const { blob: _blob, ...metadata } = record;
+    await writeFolderJson(root, folderMetadataPath('visuals', record.id), metadata);
+  })().catch(error => { folderError = error; }) : Promise.resolve();
+  try {
+    try { await write(); }
+    catch (error) {
+      if (!isMissingStore(error)) throw error;
+      database = undefined;
+      await write();
+    }
+  } catch (error) { indexedError = error; }
+  await folderWrite;
+  if (indexedError) throw indexedError;
+  if (folderError) throw folderError;
   if (!resolved.has(record.id)) {
     cacheResolved(record.id, {
       url: URL.createObjectURL(record.blob),
@@ -185,17 +211,54 @@ async function putRecord(record: VisualRecord): Promise<void> {
   }
 }
 
+/** Restore the exact original visual bytes and metadata from a folder vault. */
+export async function restoreLocalVisualRecord(record: VisualRecord): Promise<boolean> {
+  if (!record || !isVisualId(record.id) || !isReadableBlob(record.blob) || record.blob.size === 0) return false;
+  if (recordCache.has(record.id) || await getLocalVisualRecord(record.id)) return true;
+  recordCache.set(record.id, record);
+  const meta: VisualMeta = {
+    url: URL.createObjectURL(record.blob), kind: record.kind, mime: record.mime,
+    sourceKind: record.sourceKind, title: record.title,
+  };
+  cacheResolved(record.id, meta, record.blob);
+  notify();
+  try {
+    const db = await openVault();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  } catch { /* exact folder bytes remain in the session cache */ }
+  return true;
+}
+
 export async function getLocalVisualRecord(id: string): Promise<VisualRecord | null> {
   const key = String(id || '').toLowerCase();
   if (!isVisualId(key)) return null;
+  const cached = recordCache.get(key);
+  // This tab's latest write is authoritative. In particular, do not resurrect
+  // an older IndexedDB record when a newer write could not be committed.
+  if (cached) return cached;
   try {
     const db = await openVault();
     return await new Promise<VisualRecord | null>((resolve, reject) => {
       const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-      request.onsuccess = () => resolve((request.result as VisualRecord | undefined) || null);
+      request.onsuccess = () => {
+        const stored = request.result as VisualRecord | undefined;
+        if (stored && isReadableBlob(stored.blob)) { resolve(stored); return; }
+        // Some browser/test Blob realms cannot be structured-cloned by
+        // IndexedDB. Use the exact session record rather than inventing bytes.
+        resolve(cached || null);
+      };
       request.onerror = () => reject(request.error || new Error('Cannot read visual'));
     });
-  } catch { return null; }
+  } catch {
+    // An unavailable/blocked database must not hide a record already held in
+    // this session. This is a fallback only; no replacement bytes are made.
+    return cached || null;
+  }
 }
 
 export async function getAllLocalVisualRecords(): Promise<VisualRecord[]> {
@@ -203,10 +266,17 @@ export async function getAllLocalVisualRecords(): Promise<VisualRecord[]> {
     const db = await openVault();
     return await new Promise<VisualRecord[]>((resolve, reject) => {
       const request = db.transaction(STORE, 'readonly').objectStore(STORE).getAll();
-      request.onsuccess = () => resolve((request.result as VisualRecord[]) || []);
+      request.onsuccess = () => {
+        const records = (request.result as VisualRecord[]) || [];
+        const items = records.map(record => recordCache.get(record.id) || recordCache.get(record.id.toLowerCase())
+          || (isReadableBlob(record.blob) ? record : null)).filter((record): record is VisualRecord => Boolean(record));
+        const ids = new Set(items.map(record => record.id));
+        for (const cached of recordCache.values()) if (!ids.has(cached.id)) items.push(cached);
+        resolve(items);
+      };
       request.onerror = () => reject(request.error || new Error('Cannot read visuals'));
     });
-  } catch { return []; }
+  } catch { return [...recordCache.values()]; }
 }
 
 /**
@@ -223,7 +293,7 @@ export async function computeVisualId(blob: Blob, ext?: string): Promise<string>
 }
 
 /** Same content digest as the ID (extension/MIME classification may be repaired). */
-async function matchesVisualIdDigest(blob: Blob, id: string): Promise<boolean> {
+export async function matchesVisualIdDigest(blob: Blob, id: string): Promise<boolean> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   const digest = await contentHashHex(bytes);
   return `visual_${digest}` === id.split('.')[0];
@@ -264,8 +334,8 @@ export async function registerPreparedVisual(prepared: PreparedVisual, filename?
 
 /**
  * Store the original cloud-hydrated bytes under their content-addressed ID.
- * Callers MUST verify those bytes matched the ID digest first. Browser repairs
- * are deliberately served from memory instead of being saved under this key:
+ * The digest is verified before every write. Browser repairs are deliberately
+ * served from memory instead of being saved under this key:
  * changing the bytes would break hash verification on the next device.
  */
 export async function registerLocalVisualAs(
@@ -278,6 +348,11 @@ export async function registerLocalVisualAs(
   pendingWrites++;
   listeners.forEach(listener => listener());
   try {
+    // This function is also used for cloud hydration. Never let a caller (or
+    // an old repaired record) put different bytes under an original hash.
+    if (!(await matchesVisualIdDigest(blob, key))) {
+      throw new Error('Visual bytes do not match the original content hash; refusing to store or upload them under that ID.');
+    }
     await putRecord({
       id: key, blob, kind: meta.kind, mime: meta.mime, sourceKind: meta.sourceKind,
       title: meta.title || 'Visual', filename: meta.filename, sourceText: meta.sourceText,
@@ -291,6 +366,29 @@ export async function registerLocalVisualAs(
     pendingWrites--;
     listeners.forEach(listener => listener());
   }
+}
+
+/**
+ * Restore an archived visual without changing its original bytes. A valid
+ * content-addressed ID is retained; a legacy ID that does not match the bytes
+ * is remapped to a new ID made from those same original bytes. Callers use the
+ * returned ID to update note markers. Display repair happens later, in memory.
+ */
+export async function registerImportedVisual(
+  id: string,
+  blob: Blob,
+  meta: { kind: VisualKind; mime: string; sourceKind: VisualSourceKind; title: string; filename?: string; sourceText?: string; ext?: string },
+): Promise<string> {
+  const key = String(id || '').toLowerCase();
+  if (!isVisualId(key)) throw new Error('Invalid visual id');
+  const matchesOriginalId = await matchesVisualIdDigest(blob, key).catch(() => false);
+  if (matchesOriginalId) return registerLocalVisualAs(key, blob, meta);
+  return registerLocalVisual(blob, {
+    ...meta,
+    // Prefer the MIME's canonical extension when a legacy ID used another
+    // extension. The bytes themselves are never rewritten for this decision.
+    ext: EXT_BY_MIME[meta.mime] || meta.ext,
+  });
 }
 
 /** Synchronous resolution for the renderers (empty string until hydrated). */
@@ -336,15 +434,9 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
           const sourceKind = source.sourceKind || 'html';
           const blob = source.blob;
           const title = source.title || 'Visual';
-          // Content-addressed IDs must match the original cloud bytes; allow
-          // only an extension/MIME repair of the exact same content digest.
-          if (!(await matchesVisualIdDigest(source.blob, key))) {
-            console.warn('Cloud visual hash mismatch for', key);
-            return null;
-          }
-          // Keep the exact cloud bytes under their content-addressed ID. A
-          // repaired representation is for serving only; persisting different
-          // bytes under the old hash would make the next device reject them.
+          // registerLocalVisualAs verifies the digest before writing. Keep the
+          // exact cloud bytes under their content-addressed ID; a repaired
+          // representation is for serving only.
           await registerLocalVisualAs(key, blob, {
             kind, mime, sourceKind, title, filename: source.filename,
           });

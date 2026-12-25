@@ -24,7 +24,12 @@ export function mergeVersions<T extends Versioned>(local: T[], cloud: T[]): T[] 
   const map = new Map(local.map(item => [item.id, item]));
   for (const item of cloud) {
     const cached = map.get(item.id);
-    if (cached?.deletedAt && !item.deletedAt) continue;
+    const restoring = (value: T | undefined) => Boolean((value as any)?.restoreRequested) && !value?.deletedAt;
+    // A tombstone normally wins over cached data. The sole exception is an
+    // explicitly newer restore, which may clear that tombstone. Compare versions
+    // in both directions so an older cloud delete cannot hide a pending restore.
+    if (cached?.deletedAt && !item.deletedAt && (!restoring(item) || version(item) <= version(cached))) continue;
+    if (restoring(cached) && item.deletedAt && version(cached) > version(item)) continue;
     if (!cached || version(item) >= version(cached) || item.deletedAt) map.set(item.id, item);
   }
   return [...map.values()].filter(item => !item.deletedAt);

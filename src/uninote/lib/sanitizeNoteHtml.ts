@@ -1,5 +1,5 @@
 import { isLocalMediaObjectUrl } from '../utils/mediaStore';
-import { isLocalVisualObjectUrl } from './visualsStore';
+import { getLocalVisualMeta, isLocalVisualObjectUrl } from './visualsStore';
 import DOMPurify from 'dompurify';
 import { isVisualId } from './visualMarker';
 
@@ -57,16 +57,16 @@ DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
   }
   if (['src', 'href', 'data-raw-url'].includes(data.attrName)) {
     const isBlob = /^blob:/i.test(data.attrValue);
-    // A visual iframe is vetted again in afterSanitizeAttributes (valid
-    // data-visual-id + blob URL => sandbox="allow-scripts" only). Note HTML
-    // can never mint blob URLs itself, so a blob src is either one of our
-    // vault URLs or an iframe that already carries a valid visual ID.
+    // A visual iframe must use the exact blob URL minted for its own visual
+    // ID. A valid-looking ID or URL shape alone is not proof of ownership.
     const isValidBlob = /^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(data.attrValue);
-    // Iframe src is finally vetted in afterSanitizeAttributes (valid
-    // data-visual-id + blob URL => sandbox="allow-scripts" only); any iframe
-    // without that exact shape is removed from the DOM.
+    // Iframe src is finally vetted in afterSanitizeAttributes; any iframe
+    // without the exact app-minted visual URL is removed from the DOM.
+    const visualId = node.nodeName === 'IFRAME' ? (node.getAttribute('data-visual-id') || '').toLowerCase() : '';
+    const ownedVisualBlob = node.nodeName === 'IFRAME' && isVisualId(visualId)
+      && getLocalVisualMeta(visualId)?.url === data.attrValue;
     const canUseBlob = data.attrName === 'src' && (
-      node.nodeName === 'IFRAME' && isValidBlob
+      (node.nodeName === 'IFRAME' && isValidBlob && ownedVisualBlob)
       || (node.nodeName === 'IMG' && (isLocalMediaObjectUrl(data.attrValue) || isLocalVisualObjectUrl(data.attrValue)))
     );
     data.keepAttr = isBlob ? canUseBlob : isSafeUrl(data.attrValue, data.attrName !== 'href');
@@ -97,7 +97,7 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   // allow-scripts WITHOUT allow-same-origin: the simulation can run, draw and
   // interact, but cannot read the note, storage, cookies or parent page.
   const visualId = frame.getAttribute('data-visual-id') || '';
-  if (isVisualId(visualId) && /^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(src)) {
+  if (isVisualId(visualId) && getLocalVisualMeta(visualId.toLowerCase())?.url === src) {
     frame.setAttribute('sandbox', 'allow-scripts');
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.removeAttribute('loading');

@@ -1,6 +1,10 @@
 import { getMediaReferences } from '../lib/mediaPromotion';
 import { extractYouTubeId } from '../lib/youtube';
 import { reportStorageFailure, writeLocalValue, readLocalValue, listLocalKeys } from '../lib/localPersistence';
+import {
+  folderBlobPath, folderMetadataPath, getActiveFolderRoot,
+  writeFolderBlob, writeFolderJson,
+} from '../lib/folderVault';
 
 export const MEDIA_DATABASE = 'uninote_media_db';
 const STORE = 'media';
@@ -8,6 +12,7 @@ interface MediaRecord { id: string; blob: Blob; filename?: string; createdAt: nu
 let database: Promise<IDBDatabase> | undefined;
 const resolved = new Map<string, string>();
 const blobCache = new Map<string, Blob>();
+const recordCache = new Map<string, MediaRecord>();
 const resolving = new Map<string, Promise<string>>();
 const listeners = new Set<() => void>();
 let revision = 0;
@@ -87,40 +92,97 @@ export const setCloudMediaFetcher = (fetcher: CloudMediaFetcher | null) => {
   cloudMediaFetcher = fetcher;
 };
 
+const isReadableBlob = (value: unknown): value is Blob => Boolean(value
+  && typeof (value as Blob).size === 'number'
+  && typeof (value as Blob).slice === 'function');
+
 async function putBlob(id: string, blob: Blob, filename?: string): Promise<void> {
+  const createdAt = Date.now();
+  const record: MediaRecord = { id, blob, filename, createdAt };
+  recordCache.set(id, record);
   const write = async () => {
     const db = await openVault();
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(STORE, 'readwrite');
-      transaction.objectStore(STORE).put({ id, blob, filename, createdAt: Date.now() } satisfies MediaRecord);
+      transaction.objectStore(STORE).put(record);
       // Request success is not durability: wait for transaction completion.
       transaction.oncomplete = () => resolve();
       transaction.onabort = transaction.onerror = () => reject(transaction.error || new Error('Media transaction failed'));
     });
   };
-  try { await write(); }
-  catch (error) {
-    if (!isMissingStore(error)) throw error;
-    database = undefined; // Force the healing reopen, then retry exactly once.
-    await write();
-  }
+  const root = getActiveFolderRoot();
+  let indexedError: unknown = null;
+  let folderError: unknown = null;
+  // Attach the rejection handler immediately: a folder permission failure can
+  // settle before a slow IndexedDB transaction finishes.
+  const folderWrite = root ? (async () => {
+    await writeFolderBlob(root, folderBlobPath('media', id), blob);
+    await writeFolderJson(root, folderMetadataPath('media', id), { id, filename, createdAt });
+  })().catch(error => { folderError = error; }) : Promise.resolve();
+  try {
+    try { await write(); }
+    catch (error) {
+      if (!isMissingStore(error)) throw error;
+      database = undefined; // Force the healing reopen, then retry exactly once.
+      await write();
+    }
+  } catch (error) { indexedError = error; }
+  // Start/await the folder write even when IndexedDB is unavailable. Both are
+  // attempted, but either failure is reported instead of claiming durability.
+  await folderWrite;
+  if (indexedError) throw indexedError;
+  if (folderError) throw folderError;
   if (!resolved.has(id)) { cacheResolved(id, URL.createObjectURL(blob)); }
   blobCache.set(id, blob);
   notify();
 }
 
+/** Restore exact folder bytes without changing their content-addressed ID. */
+export async function restoreLocalMediaRecord(id: string, blob: Blob, filename?: string): Promise<boolean> {
+  if (!id || !isReadableBlob(blob) || blob.size === 0) return false;
+  if (recordCache.has(id) || await getLocalMediaBlob(id)) return true;
+  const record: MediaRecord = { id, blob, filename, createdAt: Date.now() };
+  recordCache.set(id, record);
+  blobCache.set(id, blob);
+  cacheResolved(id, URL.createObjectURL(blob), blob);
+  notify();
+  // IndexedDB is an optimization during folder restore. The exact folder Blob
+  // remains in recordCache even if the browser database is blocked.
+  try {
+    const db = await openVault();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  } catch { /* folder bytes are still available in this session */ }
+  return true;
+}
+
 export async function getLocalMediaBlob(id: string): Promise<Blob | null> {
+  const cached = recordCache.get(id)?.blob || null;
+  // Prefer the latest session value over a stale durable copy after a failed
+  // write; never manufacture bytes when neither destination has a record.
+  if (cached) return cached;
   try {
     const db = await openVault();
     const fromIdb = await new Promise<Blob | null>((resolve, reject) => {
       const request = db.transaction(STORE, 'readonly').objectStore(STORE).get(id);
-      request.onsuccess = () => resolve((request.result as MediaRecord | undefined)?.blob || null);
+      request.onsuccess = () => {
+        const stored = (request.result as MediaRecord | undefined)?.blob;
+        if (isReadableBlob(stored)) { resolve(stored); return; }
+        resolve(cached);
+      };
       request.onerror = () => reject(request.error);
     });
     if (fromIdb) return fromIdb;
-  } catch {}
+  } catch {
+    // Keep the exact session Blob available if IndexedDB is blocked or an
+    // older browser cannot structured-clone it. Never synthesize a fallback.
+  }
 
-  return null;
+  return cached;
 }
 
 export async function getAllLocalMediaBlobs(): Promise<{ id: string; blob: Blob; filename?: string }[]> {
@@ -132,12 +194,25 @@ export async function getAllLocalMediaBlobs(): Promise<{ id: string; blob: Blob;
       const request = store.getAll();
       request.onsuccess = () => {
         const records = (request.result as MediaRecord[]) || [];
-        resolve(records.map(r => ({ id: r.id, blob: r.blob, filename: r.filename })));
+        const items: { id: string; blob: Blob; filename?: string }[] = [];
+        const ids = new Set<string>();
+        for (const record of records) {
+          const cached = recordCache.get(record.id);
+          const blob = cached?.blob || (isReadableBlob(record.blob) ? record.blob : null);
+          if (blob) {
+            items.push({ id: record.id, blob, filename: cached?.filename || record.filename });
+            ids.add(record.id);
+          }
+        }
+        for (const [id, record] of recordCache) {
+          if (!ids.has(id)) items.push({ id, blob: record.blob, filename: record.filename });
+        }
+        resolve(items);
       };
       request.onerror = () => reject(request.error);
     });
   } catch {
-    return [];
+    return [...recordCache].map(([id, record]) => ({ id, blob: record.blob, filename: record.filename }));
   }
 }
 

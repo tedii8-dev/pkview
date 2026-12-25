@@ -70,13 +70,9 @@ interface PromptModalProps {
   onCancel: () => void;
 }
 
-export const PromptModal = ({ isOpen, title, defaultValue, onConfirm, onCancel }: PromptModalProps) => {
+const PromptModalContent = ({ isOpen, title, defaultValue, onConfirm, onCancel }: PromptModalProps) => {
   const [value, setValue] = useState(defaultValue);
   const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    setValue(defaultValue);
-  }, [defaultValue, isOpen]);
 
   const handleSubmit = (e?: React.SyntheticEvent) => {
     if (e) {
@@ -175,6 +171,10 @@ export const PromptModal = ({ isOpen, title, defaultValue, onConfirm, onCancel }
   );
 };
 
+export const PromptModal = (props: PromptModalProps) => (
+  <PromptModalContent key={`${props.isOpen ? 'open' : 'closed'}:${props.defaultValue}`} {...props} />
+);
+
 // YouTube Extraction Helper
 
 interface YouTubeModalProps {
@@ -183,18 +183,10 @@ interface YouTubeModalProps {
   onInsert: (url: string, align: 'left' | 'center' | 'right', size: 'small' | 'medium' | 'large' | 'full') => void;
 }
 
-export const YouTubeModal = ({ isOpen, onClose, onInsert }: YouTubeModalProps) => {
+const YouTubeModalContent = ({ isOpen, onClose, onInsert }: YouTubeModalProps) => {
   const [url, setUrl] = useState('');
   const [align, setAlign] = useState<'left' | 'center' | 'right'>('center');
   const [size, setSize] = useState<'small' | 'medium' | 'large' | 'full'>('medium');
-
-  useEffect(() => {
-    if (isOpen) {
-      setUrl('');
-      setAlign('center');
-      setSize('medium');
-    }
-  }, [isOpen]);
 
   const extracted = extractYouTubeId(url);
   const isValid = Boolean(extracted);
@@ -283,6 +275,8 @@ export const YouTubeModal = ({ isOpen, onClose, onInsert }: YouTubeModalProps) =
               {/* Video Thumbnail Preview Card */}
               {extracted && (
                 <div className="relative aspect-video rounded-2xl overflow-hidden border border-white/10 bg-black/60 group shadow-lg">
+                  {/* Remote YouTube thumbnail; no static Next remote-host configuration is needed. */}
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={`https://img.youtube.com/vi/${extracted.videoId}/mqdefault.jpg`}
                     alt="Video thumbnail"
@@ -422,6 +416,10 @@ export const YouTubeModal = ({ isOpen, onClose, onInsert }: YouTubeModalProps) =
   );
 };
 
+export const YouTubeModal = (props: YouTubeModalProps) => (
+  <YouTubeModalContent key={props.isOpen ? 'open' : 'closed'} {...props} />
+);
+
 interface ImageModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -449,7 +447,7 @@ export const cleanImageUrl = (input: string): string => {
   return trimmed;
 };
 
-export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }: ImageModalProps) => {
+const ImageModalContent = ({ isOpen, onClose, userId, onInsert, onInsertBatch }: ImageModalProps) => {
   const [mode, setMode] = useState<'upload' | 'url'>('upload');
   const [url, setUrl] = useState('');
   const [alt, setAlt] = useState('');
@@ -472,29 +470,17 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
     if (previewUrlRef.current) { try { URL.revokeObjectURL(previewUrlRef.current); } catch { /* noop */ } }
   }, []);
 
-  useEffect(() => {
-    if (isOpen) {
-      setUrl('');
-      setAlt('');
-      setSelectedFiles([]);
-      clearPreview();
-      setAlign('center');
-      setSize('medium');
-      setIsUploading(false);
-      setImgError(false);
-      setUploadError(null);
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
+  const updateUrl = (value: string) => {
+    setUrl(value);
     setImgError(false);
     setUploadError(null);
-  }, [url]);
+  };
 
   const handleFilesSelect = (files: File[]) => {
     const images = files.filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|bmp|heic|heif)$/i.test(f.name));
     if (!images.length) return;
     setSelectedFiles(images);
+    setImgError(false);
     setUploadError(null);
     if (!alt) setAlt(images[0].name.replace(/\.[^/.]+$/, ""));
     clearPreview();
@@ -517,7 +503,7 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
       const cleaned = cleanImageUrl(pastedText);
       if (cleaned) {
         e.preventDefault();
-        setUrl(cleaned);
+        updateUrl(cleaned);
       }
     }
   };
@@ -651,6 +637,8 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
                   ) : (
                     <div className="relative rounded-2xl overflow-hidden border border-white/10 bg-black/40 p-2 flex items-center gap-3">
                       {previewUrl && (
+                        // A selected local file is represented by a Blob URL.
+                        // eslint-disable-next-line @next/next/no-img-element
                         <img src={previewUrl} alt="Preview" className="w-16 h-16 object-cover rounded-xl border border-white/10 shrink-0" />
                       )}
                       <div className="flex-1 min-w-0 text-left">
@@ -678,7 +666,7 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
                     autoFocus
                     type="text"
                     value={url}
-                    onChange={(e) => setUrl(e.target.value)}
+                    onChange={(e) => updateUrl(e.target.value)}
                     onPaste={handleUrlPaste}
                     placeholder="Paste image link or https://example.com/image.png"
                     className="w-full bg-white/5 border border-white/10 focus:border-accent rounded-2xl px-4 py-3 text-sm outline-none transition-all placeholder:text-text/30 text-text"
@@ -686,6 +674,8 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
                   {url.trim() !== '' && (
                     <div className="mt-3 relative rounded-2xl overflow-hidden border border-white/10 bg-black/50 p-2 text-center min-h-[100px] flex flex-col items-center justify-center">
                       {!imgError ? (
+                        // Note images may be local Blob URLs or arbitrary remote hosts.
+                        // eslint-disable-next-line @next/next/no-img-element
                         <img
                           key={cleanImageUrl(url)}
                           src={resolveLocalImage(cleanImageUrl(url))}
@@ -822,6 +812,10 @@ export const ImageModal = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
     </AnimatePresence>
   );
 };
+
+export const ImageModal = (props: ImageModalProps) => (
+  <ImageModalContent key={props.isOpen ? 'open' : 'closed'} {...props} />
+);
 
 // Media Layout Helper
 

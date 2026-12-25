@@ -7,6 +7,7 @@ let uploadGate: Promise<void> | null = null;
 let uploadStarted: (() => void) | null = null;
 let session: any = null;
 let delayedGetSession = false;
+let failReads = false;
 const authListeners = new Set<(event: string, s: any) => void>();
 
 class Builder {
@@ -24,6 +25,7 @@ class Builder {
   maybeSingle() { this.singleMode = 'maybeSingle'; return this.execute(); }
   matched(): Row[] { return tables[this.table].filter(row => this.filters.every(([k, v]) => row[k] === v)); }
   async execute(): Promise<{ data: any; error: any }> {
+    if (this.op === 'select' && failReads) return { data: null, error: { message: 'offline test' } };
     if (this.op === 'select') return { data: this.singleMode === 'array' ? this.matched() : this.matched()[0] ?? null, error: null };
     if (this.op === 'upsert') {
       const row = this.payload;
@@ -91,13 +93,15 @@ import { registerLocalBlob } from '../src/uninote/utils/mediaStore';
 import { prepareVisualBlob, buildVisualMarker } from '../src/uninote/lib/visualMarker';
 import { registerPreparedVisual } from '../src/uninote/lib/visualsStore';
 import { getCloudWarning } from '../src/uninote/lib/cloudStatus';
+import { mergeVersions } from '../src/uninote/lib/cloudSync';
+import type { Note } from '../src/uninote/supabase';
 
 const uid = 'user-1';
 
 beforeEach(() => {
   tables.folders = []; tables.notes = []; tables.media = []; storage.clear();
   localStorage.clear();
-  uploadGate = null; uploadStarted = null; delayedGetSession = false;
+  uploadGate = null; uploadStarted = null; delayedGetSession = false; failReads = false;
   session = { user: { id: uid, email: 'study@example.com', user_metadata: { full_name: 'Study User' } }, access_token: 'fake' };
   sync.observeAuth(() => undefined, () => undefined);
 });
@@ -162,5 +166,65 @@ describe('Sync & auth hardening', () => {
     const user = await sync.signInWithEmail('other@example.com', 'correct-horse');
     expect(user?.uid).toBe(uid);
     expect((await sync.getAllNotes(uid)).some(n => n.title === 'Only account 1')).toBe(true);
+  });
+
+  it('restores locally offline and clears the cloud tombstone on retry', async () => {
+    const note = await sync.createNote(uid, 'general', 'Restore offline', [{ id: 's1', title: 'S', content: 'x' }]);
+    await sync.deleteNote(uid, note.id);
+    failReads = true;
+    const restored = await sync.restoreDeletedNote(uid, { ...note, deletedAt: Date.now() });
+    expect(restored.deletedAt).toBeUndefined();
+    expect((await sync.getAllNotes(uid)).some(item => item.id === note.id)).toBe(true);
+    failReads = false;
+    await sync.retryAccountSync(uid);
+    expect(tables.notes.find(row => row.id === note.id)?.deleted_at).toBeNull();
+  });
+
+  it('keeps an offline restore intent across a later offline edit', async () => {
+    const note = await sync.createNote(uid, 'general', 'Restore then edit', [{ id: 's1', title: 'S', content: 'x' }]);
+    await sync.deleteNote(uid, note.id);
+    failReads = true;
+    const restored = await sync.restoreDeletedNote(uid, { ...note, deletedAt: Date.now() });
+    const { restoreRequested: _restoreMarker, ...withoutMarker } = restored;
+    const edited = await sync.saveNoteDirect(uid, { ...withoutMarker, title: 'Edited while offline' });
+    expect(edited.restoreRequested).toBe(true);
+    failReads = false;
+    await sync.retryAccountSync(uid);
+    expect(tables.notes.find(row => row.id === note.id)).toMatchObject({ deleted_at: null, title: 'Edited while offline' });
+  });
+
+  it('blocks stale editor saves after delete until an explicit restore', async () => {
+    const note = await sync.createNote(uid, 'general', 'Delete race', [{ id: 's1', title: 'S', content: 'x' }]);
+    await sync.deleteNote(uid, note.id);
+    await expect(sync.saveNoteDirect(uid, { ...note, title: 'Stale editor flush' })).rejects.toThrow(/Restore.*Trash/i);
+    expect((await sync.getAllNotes(uid)).some(item => item.id === note.id)).toBe(false);
+    const restored = await sync.restoreDeletedNote(uid, { ...note, deletedAt: Date.now() });
+    await sync.saveNoteDirect(uid, { ...restored, title: 'Edit after restore' });
+    expect(tables.notes.find(row => row.id === note.id)?.title).toBe('Edit after restore');
+  });
+
+  it('does not let an older cloud tombstone hide a newer pending restore', () => {
+    const old = 1_700_000_000_000;
+    const tombstone = { id: 'note_restore', folderId: 'general', title: 'Deleted', sections: [], createdAt: old, updatedAt: old, deletedAt: old } as Note;
+    const restored = { ...tombstone, title: 'Restored', updatedAt: old + 1_000, deletedAt: undefined, restoreRequested: true } as Note;
+    expect(mergeVersions([restored], [tombstone]).map(note => note.id)).toEqual(['note_restore']);
+    const newerDelete = { ...tombstone, updatedAt: old + 2_000, deletedAt: old + 2_000 } as Note;
+    expect(mergeVersions([restored], [newerDelete])).toEqual([]);
+    const ordinaryEdit = { ...restored, restoreRequested: undefined } as Note;
+    expect(mergeVersions([ordinaryEdit], [tombstone])).toEqual([]);
+  });
+
+  it('deletes a known folder subtree locally offline and replays tombstones', async () => {
+    const root = await sync.createFolder(uid, 'Root offline', null, 1);
+    const child = await sync.createFolder(uid, 'Child offline', root.id, 2);
+    const note = await sync.createNote(uid, child.id, 'Nested offline', [{ id: 's1', title: 'S', content: 'x' }]);
+    failReads = true;
+    await sync.deleteFolderRecursive(uid, root.id);
+    expect((await sync.getAllFolders(uid)).some(item => item.id === root.id || item.id === child.id)).toBe(false);
+    expect((await sync.getAllNotes(uid)).some(item => item.id === note.id)).toBe(false);
+    failReads = false;
+    await sync.retryAccountSync(uid);
+    expect(tables.notes.find(row => row.id === note.id)?.deleted_at).toBeTypeOf('number');
+    expect(tables.folders.filter(row => row.id === root.id || row.id === child.id).every(row => typeof row.deleted_at === 'number')).toBe(true);
   });
 });

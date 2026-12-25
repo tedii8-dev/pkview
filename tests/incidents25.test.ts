@@ -138,9 +138,9 @@ describe('25 incident classes — paste, ZIP, runtime, security and recovery', (
     expect(out).not.toContain('<a href=');
   });
 
-  it('18: crafted allow-same-origin on visual iframe is stripped', () => {
+  it('18: an unowned visual iframe URL is removed, never given a sandbox escape', () => {
     const out = sanitizeNoteHtml(`<iframe data-visual-id="${FID}" src="blob:http://localhost/x" sandbox="allow-scripts allow-same-origin"></iframe>`);
-    expect(out).toContain('sandbox="allow-scripts"');
+    expect(out).not.toContain('<iframe');
     expect(out).not.toContain('allow-same-origin');
   });
 

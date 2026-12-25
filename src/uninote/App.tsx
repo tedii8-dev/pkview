@@ -24,7 +24,7 @@ import {
   getSupabaseAuth, observeAuth, signInWithEmail, signUpWithEmail, completeRedirectSignIn, logout, retryAccountSync,
   createFolder, renameFolder, deleteFolderRecursive, getAllFolders, moveFolder, uploadVaultBlob, uploadVaultVisual,
   getAllNotes, createNote, updateNote, deleteNote, subscribeFolders, subscribeNotes,
-  uploadImageFile, saveNoteDirect, saveFolderDirect, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote,
+  uploadImageFile, saveNoteDirect, saveFolderDirect, stageNoteForSync, stageFolderForSync, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote,
   type AuthUser, type Folder, type Note, type NoteSection,
 } from './supabase';
 import {
@@ -42,7 +42,7 @@ import {
   Cloud, CloudOff, Undo, Redo, CloudUpload, Highlighter, Underline,
   Youtube, Play, CheckCircle2, AlertCircle, Search, ChevronUp, ChevronDown, SlidersHorizontal,
   Sparkles, BookOpen, List, Hash, Copy, FileDown, RotateCcw, Share2, Palette, Clock,
-  Layers, Pencil, MonitorPlay, Package, Code
+  Layers, Pencil, MonitorPlay, Package, Code, HardDrive
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import { getAvatarUrl } from './lib/userIdentity';
@@ -51,14 +51,19 @@ import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
 import { bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder } from './lib/visualBundle';
-import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerLocalVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
-import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf, normalizeSvgDocument, repairVisualBlob } from './lib/visualMarker';
+import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerImportedVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
+import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf, getVisualReferences } from './lib/visualMarker';
 import { detectRunnableCodePaste, isZipBlob } from './lib/codeHygiene';
-import { planPackImport, looksLikeStudyPackZip, PACK_MAX_ZIP_BYTES, PACK_MAX_TOTAL_BYTES } from './lib/packImport';
+import { planPackImport, looksLikeStudyPackZip, extractPackEntries, PACK_MAX_ZIP_BYTES } from './lib/packImport';
 import { useVisualRevision } from './hooks/useVisualRevision';
 import JSZip from 'jszip';
 import TurndownService from 'turndown';
 import { getLocalMediaBlob, getAllLocalMediaBlobs, registerLocalImage, resolveLocalImage, sanitizeContentImages, getMediaCandidates, getPendingMediaWrites, subscribeMedia, compressImageFile, hydrateMedia } from './utils/mediaStore';
+import {
+  getActiveFolderVault, pickFolderVault, requestFolderDirectoryPicker,
+  type FolderVaultSelection,
+} from './lib/folderVault';
+import { mirrorCurrentVaultToFolder, restoreFolderVaultData } from './lib/folderVaultSync';
 
 // --- Custom UI Components ---
 
@@ -131,6 +136,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [folderVault, setFolderVault] = useState<FolderVaultSelection | null>(() => getActiveFolderVault());
+  const [isSwitchingFolder, setIsSwitchingFolder] = useState(false);
   const [currentTheme, setCurrentTheme] = useState<ThemeId>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('aetheria_settings') || '{}');
@@ -204,6 +211,9 @@ export default function App() {
   });
   parentIdRef.current = currentParentId;
   const editorFlushRef = useRef<(() => void) | null>(null);
+  const migrateGuestDataToUserRef = useRef<(
+    uid: string, guestFolders: Folder[], guestNotes: Note[], email?: string | null, displayName?: string | null, backgroundSync?: boolean
+  ) => Promise<void> | null>(null);
   const [selectedNote, setSelectedNote] = useState<Note | null>(null);
   const selectedNoteRef = useRef<Note | null>(null);
   selectedNoteRef.current = selectedNote;
@@ -296,7 +306,7 @@ export default function App() {
     const current = loadGuestNotes(uid);
     saveGuestNotes([restored, ...current.filter(n => n.id !== restored.id)], uid);
     setAllVaultNotes(prev => [restored, ...prev.filter(n => n.id !== restored.id)]);
-    if (user) { try { await restoreDeletedNote(user.uid, restored); showToast('Note restored from Trash.', 'success'); } catch { showToast('Note restored in this browser, but cloud restore needs a connection — keep this tab open and retry while online, or it may reappear as deleted after a refresh.', 'error'); } }
+    if (user) { try { await restoreDeletedNote(user.uid, restored); showToast('Note restored from Trash. If cloud sync is pending, use Retry cloud sync when connected.', 'success'); } catch { showToast('Note restored in this browser. Cloud restore was not confirmed; use Retry cloud sync when connected.', 'error'); } }
     else showToast('Note restored from Trash.', 'success');
     void fetchItems(user?.uid ?? 'guest_user', currentParentId);
   };
@@ -554,6 +564,35 @@ export default function App() {
     }, 4000);
   }, []);
 
+  const handleSwitchToLocal = () => {
+    // This call must remain the first browser API operation in the click
+    // handler. In particular, do not await an editor flush or backup first:
+    // doing so consumes transient activation and causes getFileHandle errors.
+    let picker: ReturnType<typeof requestFolderDirectoryPicker>;
+    try { picker = requestFolderDirectoryPicker(); }
+    catch (error: any) {
+      showToast(`Could not switch to local folder: ${error?.message || String(error)}`, 'error');
+      return;
+    }
+    setIsSwitchingFolder(true);
+    void (async () => {
+      try {
+        editorFlushRef.current?.();
+        const selection = await pickFolderVault(picker);
+        await mirrorCurrentVaultToFolder();
+        await restoreFolderVaultData();
+        setFolderVault(selection);
+        showToast(`Local folder vault active: ${selection.name}. Notes, images and visuals will be saved there.`, 'success');
+      } catch (error: any) {
+        if (error?.name !== 'AbortError') {
+          showToast(`Could not switch to local folder: ${error?.message || String(error)}`, 'error');
+        }
+      } finally {
+        setIsSwitchingFolder(false);
+      }
+    })();
+  };
+
   useEffect(() => {
     const protectPendingMedia = (event: BeforeUnloadEvent) => {
       editorFlushRef.current?.();
@@ -703,7 +742,7 @@ export default function App() {
             if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; Retry cloud sync after checking connectivity and rules.');
           });
           if (!valid()) return;
-          await migrateGuestDataToUser(currentUser.uid, loadGuestFolders(), loadGuestNotes(), currentUser.email, currentUser.displayName);
+          await migrateGuestDataToUserRef.current?.(currentUser.uid, loadGuestFolders(), loadGuestNotes(), currentUser.email, currentUser.displayName);
         } catch (err) {
           if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; Retry cloud sync after checking connectivity and rules.');
         }
@@ -742,10 +781,11 @@ export default function App() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
   const migrateGuestDataToUser = async (
-    uid: string, guestFolders: Folder[], guestNotes: Note[], email?: string | null, displayName?: string | null
+    uid: string, guestFolders: Folder[], guestNotes: Note[], email?: string | null, displayName?: string | null, backgroundSync = true
   ) => {
     if (getSupabaseAuth().currentUser?.uid !== uid) throw new Error('Account changed');
-    await registerUserDoc(uid, email || '', displayName || undefined);
+    // Profile registration is not a prerequisite for keeping guest data local.
+    void registerUserDoc(uid, email || '', displayName || undefined).catch(() => undefined);
     // A guest item may be claimed by one account only. Never copy account edits back to Guest.
     const readClaims = (): Record<string, string> => { try { return JSON.parse(readLocalValue('uninote_guest_claims') || '{}'); } catch { return {}; } };
     const readMap = (): Record<string, string> => { try { return JSON.parse(readLocalValue(`uninote_guest_map_${uid}`) || '{}'); } catch { return {}; } };
@@ -763,20 +803,30 @@ export default function App() {
     for (const f of folders) mapId('folders', f.id);
     for (const f of folders.sort((a, b) => a.level - b.level)) {
       if (readClaims()[`folders:${f.id}`] === uid) continue;
-      await saveFolderDirect(uid, { ...f, id: mapId('folders', f.id), parentId: f.parentId ? map[`folders:${f.parentId}`] || null : null });
+      stageFolderForSync(uid, { ...f, id: mapId('folders', f.id), parentId: f.parentId ? map[`folders:${f.parentId}`] || null : null });
       claim('folders', f.id);
     }
     for (const n of notes) {
-      await saveNoteDirect(uid, { ...n, id: mapId('notes', n.id), folderId: map[`folders:${n.folderId}`] || 'general', isLocalOnly: false, isImported: false });
+      stageNoteForSync(uid, { ...n, id: mapId('notes', n.id), folderId: map[`folders:${n.folderId}`] || 'general', isLocalOnly: false, isImported: false });
       claim('notes', n.id);
     }
-    // Migrate local media/visual blobs in the background after notes and folders
-    // are in place. Awaiting dozens of large photos here froze the account
-    // transition and made sync look broken. Failures are still reported and
-    // blobs remain staged in the media outbox for Retry cloud sync.
-    void (async () => {
-      const localBlobs = await getAllLocalMediaBlobs().catch(() => []);
-      const localVisuals = await getAllLocalVisualRecords().catch(() => []);
+    // Migrate only blobs referenced by notes in this account's cache (including
+    // the guest notes just staged above). The device vault is shared across
+    // accounts; uploading every record here could copy one account's private
+    // media into another account's private Storage bucket.
+    const syncNotes = loadGuestNotes(uid);
+    const referencedMedia = new Set(syncNotes.flatMap(note => note.sections.flatMap(section => getMediaReferences(section.content))));
+    const referencedVisuals = new Set(syncNotes.flatMap(note => note.sections.flatMap(section => getVisualReferences(section.content))));
+    // Automatic login migration stays nonblocking. An explicit Retry cloud
+    // sync passes false and waits for this lane before refreshing the UI.
+    const retry = retryAccountSync(uid);
+    if (backgroundSync) void retry.catch(() => undefined);
+    else await retry;
+    // Migrate referenced local media/visual blobs after notes and folders are
+    // in place. Failures remain staged for Retry cloud sync.
+    const migrateBlobs = (async () => {
+      const localBlobs = (await getAllLocalMediaBlobs().catch(() => [])).filter(item => referencedMedia.has(item.id));
+      const localVisuals = (await getAllLocalVisualRecords().catch(() => [])).filter(record => referencedVisuals.has(record.id));
       let failedMedia = 0;
       let failedVisuals = 0;
       const queue = [
@@ -793,8 +843,14 @@ export default function App() {
       if (accountUidRef.current !== uid) return;
       if (failedMedia) showToast(`${failedMedia} image(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
       if (failedVisuals) showToast(`${failedVisuals} visual(s) could not be copied to the cloud yet. They remain safe in this browser; use Retry cloud sync when connected.`, 'error');
-    })().catch(() => undefined);
+    })();
+    if (backgroundSync) void migrateBlobs.catch(() => undefined);
+    else await migrateBlobs;
   };
+
+  useLayoutEffect(() => {
+    migrateGuestDataToUserRef.current = migrateGuestDataToUser;
+  });
 
   const handleAuthSubmit = async (mode: 'signin' | 'signup', email: string, password: string): Promise<AuthSubmitResult> => {
     editorFlushRef.current?.();
@@ -845,7 +901,7 @@ export default function App() {
       await retryAccountSync(user.uid);
       const localFolders = loadGuestFolders();
       const localNotes = loadGuestNotes();
-      await migrateGuestDataToUser(user.uid, localFolders, localNotes, user.email, user.displayName);
+      await migrateGuestDataToUser(user.uid, localFolders, localNotes, user.email, user.displayName, false);
       await fetchItems(user.uid, currentParentId);
       if (accountUidRef.current === user.uid) showToast("Cloud retry completed. Check any remaining conflict warning before clearing local data.", "success");
     } catch (err: any) {
@@ -1073,6 +1129,9 @@ export default function App() {
       onConfirm: async () => {
         try {
           const folderIdsToDelete = collectFolderIds(allFolders, folderId);
+          // Flush the open editor before creating Trash guards; otherwise its
+          // close-time save would be correctly rejected as a stale delete write.
+          if (selectedNote && folderIdsToDelete.has(selectedNote.folderId)) handleCloseNote();
           for (const n of loadGuestNotes(user?.uid).filter(n => folderIdsToDelete.has(n.folderId))) addToTrash(user?.uid, n);
 
           if (currentParentId && folderIdsToDelete.has(currentParentId)) {
@@ -1084,10 +1143,6 @@ export default function App() {
               url.searchParams.delete('folderId');
               window.history.replaceState({}, '', url.toString());
             } catch {}
-          }
-
-          if (selectedNote && folderIdsToDelete.has(selectedNote.folderId)) {
-            handleCloseNote();
           }
 
           if (!user) {
@@ -1128,6 +1183,8 @@ export default function App() {
             return updated;
           });
 
+          // Complete the close-time editor flush before marking the note deleted.
+          if (selectedNoteRef.current?.id === noteId) handleCloseNote();
           const doomed = loadGuestNotes(user?.uid).find(n => n.id === noteId);
           if (doomed) addToTrash(user?.uid, doomed);
           if (!user) {
@@ -1143,7 +1200,6 @@ export default function App() {
             return;
           }
 
-          if (selectedNoteRef.current?.id === noteId) handleCloseNote();
           await deleteNote(user.uid, noteId);
           if (accountUidRef.current !== user.uid) return;
           setNotes(prev => prev.filter(n => n.id !== noteId));
@@ -1293,6 +1349,7 @@ export default function App() {
       </div>
     );
   });
+  FolderTreeItem.displayName = 'FolderTreeItem';
 
   const navigateToFolder = (folder: Folder) => {
     editorFlushRef.current?.();
@@ -1362,6 +1419,10 @@ export default function App() {
   // Note Section Logic
   const handleSaveNote = useCallback(async (sections: NoteSection[], noteId: string) => {
     if ((user?.uid || null) !== accountUidRef.current) return;
+    const activeUid = user ? user.uid : undefined;
+    // The editor can flush during unmount or after a delete confirmation. Do
+    // not let that late write recreate a note that is already in Trash.
+    if (listTrash(activeUid).some(entry => entry.note.id === noteId)) return;
     const targetBase = selectedNoteRef.current?.id === noteId ? selectedNoteRef.current
       : loadGuestNotes(user?.uid).find(item => item.id === noteId);
     if (!targetBase) return;
@@ -1381,7 +1442,6 @@ export default function App() {
     setAllVaultNotes(prev => prev.map(n => n.id === updatedNote.id ? updatedNote : n));
 
     // 2. Persist locally, retaining complete in-tab recovery data if storage fails.
-    const activeUid = user ? user.uid : undefined;
     const currentLocal = loadGuestNotes(activeUid);
     const updatedLocal = currentLocal.some(n => n.id === updatedNote.id)
       ? currentLocal.map(n => n.id === updatedNote.id ? updatedNote : n)
@@ -1431,6 +1491,17 @@ export default function App() {
   };
   const exportNotes = async (format: 'json' | 'md' | 'html', chooseFolder = false) => {
     if (!exportTarget || isExporting) return;
+    let directory: any = null;
+    if (chooseFolder && typeof (window as any).showDirectoryPicker === 'function') {
+      // Select the destination before generating a backup. Awaiting backup
+      // generation first loses transient activation on some browsers and leads
+      // to the reported getFileHandle permission error.
+      try { directory = await requestFolderDirectoryPicker(); }
+      catch (error: any) {
+        if (error?.name !== 'AbortError') showToast(`Could not choose export folder: ${error?.message || String(error)}`, 'error');
+        return;
+      }
+    }
     editorFlushRef.current?.(); setIsExporting(true);
     try {
       const current = loadGuestNotes(user?.uid);
@@ -1440,16 +1511,20 @@ export default function App() {
       if (new TextEncoder().encode(content).length > 50 * 1024 * 1024) throw new Error('Export exceeds 50 MB. Export fewer notes or individual sections.');
       const filename = `${exportTarget.title}.${format}`.replace(/[\\/:*?"<>|]/g, '_');
       const mimeType = format === 'json' ? 'application/json' : format === 'md' ? 'text/markdown' : 'text/html';
-      if (chooseFolder && typeof (window as any).showDirectoryPicker === 'function') {
-        const directory = await (window as any).showDirectoryPicker({ mode: 'readwrite' });
+      if (directory) {
         const fileHandle = await directory.getFileHandle(filename, { create: true });
         const writable = await fileHandle.createWritable();
-        await writable.write(new Blob([content], { type: mimeType }));
-        await writable.close();
+        try {
+          await writable.write(new Blob([content], { type: mimeType }));
+          await writable.close();
+        } catch (error) {
+          try { await writable.abort(); } catch { /* noop */ }
+          throw error;
+        }
       } else {
         downloadFile(content, filename, mimeType);
       }
-      setExportTarget(null); showToast(chooseFolder && typeof (window as any).showDirectoryPicker === 'function' ? 'Backup saved to your chosen folder.' : 'Export downloaded. Choose a save location in your browser if prompted; local images are included.', 'success');
+      setExportTarget(null); showToast(directory ? 'Backup saved to your chosen folder.' : 'Export downloaded. Choose a save location in your browser if prompted; local images are included.', 'success');
     } catch (err: any) { showToast(`Export failed: ${err.message}`, 'error'); }
     finally { setIsExporting(false); }
   };
@@ -1471,24 +1546,17 @@ export default function App() {
       const visualMap = new Map<string, string>();
       for (const [visualId, entry] of Object.entries(plan.visuals)) {
         const { blob, mime } = dataUrlToBlobGeneral(entry.dataUrl);
-        let safeBlob = blob;
-        let safeMime = mime;
-        let safeKind = (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph';
-        let safeSource = (entry.sourceKind || 'html') as 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code';
-        // Legacy backups could store HTML or malformed SVG with image/svg+xml;
-        // repair BEFORE content-addressing so cloud hash checks stay valid on
-        // every device, then remap the note marker to the repaired ID.
-        const repaired = await repairVisualBlob(safeBlob, safeMime, safeSource).catch(() => null);
-        if (repaired) {
-          safeBlob = repaired.blob; safeMime = repaired.mime;
-          safeKind = repaired.kind; safeSource = repaired.sourceKind;
-        }
-        const registeredId = await registerLocalVisual(safeBlob, {
-          kind: safeKind, mime: safeMime, sourceKind: safeSource,
+        const kind = (['simulation', 'diagram', 'graph'].includes(entry.kind) ? entry.kind : 'diagram') as 'simulation' | 'diagram' | 'graph';
+        const sourceKind = (entry.sourceKind || 'html') as 'html' | 'svg' | 'js' | 'css' | 'json' | 'image' | 'code';
+        // Keep the archived bytes intact. A matching ID is retained; a legacy
+        // mismatch is remapped using a hash of those same bytes, never of a
+        // repaired display copy. The viewer repairs only what it renders.
+        const registeredId = await registerImportedVisual(visualId, blob, {
+          kind, mime, sourceKind,
           title: entry.title || 'Visual', filename: entry.filename, sourceText: entry.sourceText,
           ext: extensionOf(visualId) || undefined,
-        }).catch(() => null);
-        if (registeredId) visualMap.set(visualId.toLowerCase(), registeredId);
+        });
+        visualMap.set(visualId.toLowerCase(), registeredId);
       }
       let missingImages = 0;
       for (const note of plan.notes) for (const section of note.sections) {
@@ -1520,28 +1588,29 @@ export default function App() {
     try {
       if (file.size > PACK_MAX_ZIP_BYTES) throw new Error('Study pack exceeds 50 MB; split it into smaller packs.');
       const zip = await JSZip.loadAsync(file);
-      // Pre-decompression bomb guard: JSZip records each entry's uncompressed
-      // size; refuse oversized archives BEFORE inflating anything into memory.
-      let declaredBytes = 0;
-      for (const entry of Object.values(zip.files)) {
-        if (entry.dir) continue;
-        const uncompressed = (entry as any)._data?.uncompressedSize;
-        if (typeof uncompressed === 'number') declaredBytes += uncompressed;
-      }
-      if (declaredBytes > PACK_MAX_TOTAL_BYTES) throw new Error('Study pack expands beyond 100 MB; split it into smaller packs.');
-      const entries = Object.values(zip.files).filter(f => !f.dir).map(f => ({ path: f.name, blobPromise: f.async('blob') as Promise<Blob> }));
-      const blobs = await Promise.all(entries.map(async e => ({ path: e.path, blob: await e.blobPromise })));
+      // Check central-directory sizes and inflate sequentially. Do not create
+      // one decompression promise per entry before the plan limits are known.
+      const extracted = await extractPackEntries(zip);
       const existingFolders = loadGuestFolders(uid);
       const parent = allFolders.find(f => f.id === currentParentId) || null;
-      const plan = await planPackImport(blobs, {
+      const plan = await planPackImport(extracted.entries, {
         destinationParentId: parent?.id ?? null,
         destinationLevel: parent ? (parent.level ?? 0) + 1 : 0,
         existingFolders,
       });
+      plan.skipped.push(...extracted.skipped);
       // Deck plans start with self-contained data URLs. Commit those images to
       // the same media vault used by uploads before saving the note markers.
       if (plan.pendingImages?.length) {
         for (const section of plan.note.sections) section.content = await sanitizeContentImages(section.content);
+      }
+      if ((uid || null) !== accountUidRef.current) return;
+      // Register every referenced visual before committing the note. If a
+      // visual cannot be stored, abort the import rather than saving broken
+      // markers and silently ignoring the failure (an orphan is recoverable;
+      // a note with missing content is not).
+      for (const pending of plan.pendingVisuals) {
+        await registerPreparedVisual(pending.prepared, pending.filename);
       }
       if ((uid || null) !== accountUidRef.current) return;
       const folders = loadGuestFolders(uid);
@@ -1549,11 +1618,7 @@ export default function App() {
       const nextNotes = [plan.note, ...loadGuestNotes(uid)];
       const folderSaved = saveGuestFolders(nextFolders, uid);
       const notesSaved = saveGuestNotes(nextNotes, uid);
-      if (folderSaved && notesSaved) {
-        for (const pending of plan.pendingVisuals) {
-          await registerPreparedVisual(pending.prepared, pending.filename).catch(() => undefined);
-        }
-      }
+      if (!folderSaved || !notesSaved) throw new Error('Device storage could not commit the imported note. Your existing notes were not deleted; free space and retry.');
       setAllFolders(nextFolders); setAllVaultNotes(nextNotes);
       if (plan.skipped.length && !opts?.silent) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
       const detail = plan.skipped.slice(0, 4).map(x => `${x.path.split('/').pop()} (${x.reason})`).join('; ');
@@ -1749,6 +1814,8 @@ export default function App() {
                   aria-label="Open Account & Settings"
                 >
                   <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-white/20 bg-white/10 flex items-center justify-center shrink-0 shadow-sm group-hover:border-accent transition-all">
+                    {/* Arbitrary user avatar hosts cannot use a static Next image allowlist. */}
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={getAvatarUrl(user)}
                       alt={activeUser?.displayName || 'User'}
@@ -1844,6 +1911,8 @@ export default function App() {
                       {/* User Profile Card */}
                       <div className="flex items-center gap-3.5 p-3.5 rounded-2xl bg-white/[0.04] border border-white/10">
                         <div className="w-12 h-12 rounded-full overflow-hidden border border-white/15 bg-white/10 flex items-center justify-center shrink-0 shadow-sm" title={user?.email || 'Local Vault'}>
+                          {/* Arbitrary user avatar hosts cannot use a static Next image allowlist. */}
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
                             src={getAvatarUrl(user)}
                             alt={user ? `${activeUser?.displayName || 'Account'} (${activeUser?.email || ''})` : 'Local Vault'}
@@ -1867,6 +1936,23 @@ export default function App() {
                             {user ? user.email : "Saved in browser • No internet required"}
                           </p>
                         </div>
+                      </div>
+
+                      {/* One explicit local-folder workflow. The picker is opened
+                          synchronously by handleSwitchToLocal, before any async work. */}
+                      <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/10 space-y-2">
+                        <button
+                          type="button"
+                          onClick={handleSwitchToLocal}
+                          disabled={isSwitchingFolder}
+                          className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-accent/15 border border-accent/30 text-accent font-semibold text-xs hover:bg-accent/25 transition-all cursor-pointer disabled:opacity-50"
+                        >
+                          <HardDrive className="w-4 h-4" />
+                          <span>{isSwitchingFolder ? 'Choose a folder…' : folderVault ? `Local folder: ${folderVault.name}` : 'Switch to Local'}</span>
+                        </button>
+                        <p className="text-[11px] text-text/45 leading-relaxed">
+                          {folderVault ? 'Notes, folders, images and visuals are mirrored to this device folder.' : 'Choose a device folder to keep a durable local copy. Your existing browser vault is not deleted.'}
+                        </p>
                       </div>
 
                       {/* Supabase Auth or Cloud Sync CTA in Drawer */}
@@ -2062,7 +2148,7 @@ export default function App() {
                           onClick={() => { setIsUserDrawerOpen(false); handleSignOut(); }}
                           className="w-full flex items-center justify-center gap-2 p-3.5 rounded-xl bg-red-950/20 hover:bg-red-950/30 text-red-400 border border-red-900/30 transition-all text-sm font-semibold cursor-pointer shadow-sm active:scale-98"
                         >
-                          <LogOut className="w-4 h-4" /> Sign Out (Switch to Local Vault)
+                          <LogOut className="w-4 h-4" /> Sign Out
                         </button>
                         </>
                       ) : (
@@ -2327,7 +2413,7 @@ export default function App() {
                             ))}
                             {filteredSearchNotes.length === 0 && filteredSearchFolders.length === 0 && (
                               <div className="py-6 text-center text-xs text-text/40">
-                                No notes or folders match "{homeSearchQuery}"
+                                No notes or folders match &quot;{homeSearchQuery}&quot;
                               </div>
                             )}
                           </div>
@@ -2769,7 +2855,7 @@ export default function App() {
                 <h3 className="text-xl font-bold text-text">Move Folder</h3>
                 <button onClick={() => setMovingFolder(null)}><X className="w-5 h-5" /></button>
               </div>
-              <p className="text-sm text-text/40 mb-6">Select a new parent for <span className="text-accent">"{movingFolder.name}"</span></p>
+              <p className="text-sm text-text/40 mb-6">Select a new parent for <span className="text-accent">&quot;{movingFolder.name}&quot;</span></p>
 
               <div className="max-h-[300px] overflow-y-auto space-y-2 no-scrollbar mb-8">
                 <button
@@ -2815,7 +2901,7 @@ export default function App() {
                 <h3 className="text-xl font-bold text-text">Move Note</h3>
                 <button onClick={() => setMovingNote(null)}><X className="w-5 h-5" /></button>
               </div>
-              <p className="text-sm text-text/40 mb-6">Select a new parent for <span className="text-accent">"{movingNote.title}"</span></p>
+              <p className="text-sm text-text/40 mb-6">Select a new parent for <span className="text-accent">&quot;{movingNote.title}&quot;</span></p>
 
               <div className="max-h-[300px] overflow-y-auto space-y-2 no-scrollbar mb-8">
                 <button
@@ -3069,6 +3155,7 @@ export const LatexBlockView: React.FC<{ formula: string; displayMode?: boolean }
 
   return <div ref={containerRef} className="overflow-x-auto py-1 text-center font-serif text-text/95 select-text" />;
 });
+LatexBlockView.displayName = 'LatexBlockView';
 
 // Memoized High-Performance Markdown Preview Component
 const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia, onOpenVisual }: MarkdownPreviewProps) => {
@@ -3081,10 +3168,13 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 
   // Memoize base content (strip markers) so marked.parse and KaTeX only run when actual text or new media changes
   const normalizeBase = useCallback((str: string) => str.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, ''), []);
-  const currentBase = useMemo(() => `${normalizeBase(content)}:media-${mediaRevision}:visual-${visualRevision}`, [content, normalizeBase, mediaRevision, visualRevision]);
+  const currentBase = useMemo(() => normalizeBase(content), [content, normalizeBase]);
 
   const htmlContent = useMemo(() => {
     return renderContent(content);
+    // The external blob stores are read by renderContent. Their revisions are
+    // intentional invalidation signals even though they are not function args.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content, mediaRevision, visualRevision]);
 
   // Dedicated event listener for gear icon & media layout clicks (always attached regardless of fast-path)
@@ -3154,7 +3244,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
     return () => {
       container.removeEventListener('click', handleMediaClick, true);
     };
-  }, [onSelectMedia]);
+  }, [onSelectMedia, onOpenVisual]);
 
   useEffect(() => { void hydrateMedia(content).catch(() => undefined); }, [content]);
   useEffect(() => { void hydrateVisuals(content).catch(() => undefined); }, [content]);
@@ -3234,7 +3324,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
 
     renderNoteMath(container);
     highlightSearch(container, searchQuery, searchMatchIndex);
-  }, [htmlContent, isEditing, searchQuery, searchMatchIndex, content]);
+  }, [htmlContent, isEditing, searchQuery, searchMatchIndex, content, currentBase]);
 
   return (
     <div
@@ -3244,6 +3334,7 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
     />
   );
 });
+MarkdownPreview.displayName = 'MarkdownPreview';
 
 // Note Editor Component
 const NoteEditor: React.FC<NoteEditorProps> = ({
@@ -3268,17 +3359,20 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   const ownSaveSignaturesRef = useRef(new Set<string>());
   const mountedRef = useRef(true);
   const onSaveRef = useRef<(value: NoteSection[]) => void>(() => {});
-  onSaveRef.current = value => {
-    sectionsRef.current = value;
-    lastSavedSectionsRef.current = JSON.stringify(value);
-    ownSaveSignaturesRef.current.add(lastSavedSectionsRef.current);
-    if (ownSaveSignaturesRef.current.size > 100) ownSaveSignaturesRef.current.delete(ownSaveSignaturesRef.current.values().next().value!);
-    void onSave(value, note.id);
-  };
 
   const prevSectionIdxRef = useRef(currentSectionIndex);
   const [textBuffer, setRenderedContent] = useState(() => safeSections[currentSectionIndex]?.content || '');
   const pendingContentRef = useRef(textBuffer);
+
+  useLayoutEffect(() => {
+    onSaveRef.current = value => {
+      sectionsRef.current = value;
+      lastSavedSectionsRef.current = JSON.stringify(value);
+      ownSaveSignaturesRef.current.add(lastSavedSectionsRef.current);
+      if (ownSaveSignaturesRef.current.size > 100) ownSaveSignaturesRef.current.delete(ownSaveSignaturesRef.current.values().next().value!);
+      void onSave(value, note.id);
+    };
+  }, [onSave, note.id]);
 
   // Synchronous whole-section authority. A textarea's DOM value is never read
   // here: structured inputs contain slices, not the full document.
@@ -3289,6 +3383,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     setSections(sectionsRef.current);
     setRenderedContent(content);
   };
+  const handleTextBufferChange = (value: string) => { setTextBuffer(value); };
   const flushPendingContent = useCallback(() => {
     const snapshot = JSON.stringify(sectionsRef.current);
     if (snapshot !== lastSavedSectionsRef.current) onSaveRef.current(sectionsRef.current);
@@ -3507,17 +3602,32 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   // Search State (Floating Search Bar with live count and Next/Prev)
   const [isSearchOpen, setIsSearchOpen] = useState(Boolean(initialSearchQuery));
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
-  const [searchMatchIndex, setSearchMatchIndex] = useState(0);
-  const [searchMatches, setSearchMatches] = useState<number[]>([]);
+  const [searchMatchIndexState, setSearchMatchIndexState] = useState(0);
+  const searchMatches = useMemo(() => {
+    const activeContent = isEditing ? textBuffer : (sections[currentSectionIndex]?.content || '');
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return [];
+    const lower = activeContent.toLowerCase();
+    const indices: number[] = [];
+    let position = 0;
+    while ((position = lower.indexOf(query, position)) !== -1) {
+      indices.push(position);
+      position += Math.max(1, query.length);
+    }
+    return indices;
+  }, [searchQuery, textBuffer, sections, currentSectionIndex, isEditing]);
+  const searchMatchIndex = searchMatches.length ? Math.min(searchMatchIndexState, searchMatches.length - 1) : 0;
+  const setSearchMatchIndex = (index: number) => setSearchMatchIndexState(index);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Active Media Overlay (interactive click-to-adjust in preview)
   const [activeMediaOverlay, setActiveMediaOverlay] = useState<ActiveMediaTarget | null>(null);
   // Opening the full-screen viewer dismisses the layout overlay so its
   // high-z panel never blocks viewer controls.
-  useEffect(() => {
-    if (viewingVisualId) setActiveMediaOverlay(null);
-  }, [viewingVisualId]);
+  const openVisualViewer = (id: string) => {
+    setActiveMediaOverlay(null);
+    setViewingVisualId(id);
+  };
   useEffect(() => {
     if (!activeMediaOverlay || viewingVisualId) return;
     const onClose = () => setActiveMediaOverlay(null);
@@ -3708,7 +3818,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   }, [settings]);
 
   // Section Selector Helper
-  const handleSelectSection = (newIdx: number) => {
+  const handleSelectSection = useCallback((newIdx: number) => {
     const oldIdx = currentSectionIndexRef.current;
     if (sectionsRef.current[oldIdx] && pendingContentRef.current !== undefined) {
       sectionsRef.current = sectionsRef.current.map((s, i) => i === oldIdx ? { ...s, content: pendingContentRef.current } : s);
@@ -3723,7 +3833,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     setSections([...effectiveSections]);
     pendingContentRef.current = nextContent;
     setRenderedContent(nextContent);
-    textareaRef.current = null;
+    textareaRef.current?.blur();
     lastEditorCursorRef.current = { start: 0, end: 0 };
     onSectionChange?.(clamped);
     setHistoryStack([]);
@@ -3746,12 +3856,12 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     } catch {}
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }, [flushPendingContent, note.id, onSectionChange]);
 
   useEffect(() => {
     // Used by browser back/forward; ordinary section clicks already update refs.
     if (initialSectionIndex !== currentSectionIndexRef.current) handleSelectSection(initialSectionIndex);
-  }, [initialSectionIndex]);
+  }, [initialSectionIndex, handleSelectSection]);
 
   const handleUndo = () => {
     if (historyStack.length === 0) return;
@@ -3814,26 +3924,6 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       }
     }, 10);
   };
-
-  // Case-Insensitive Search Matching
-  useEffect(() => {
-    const activeContent = isEditing ? textBuffer : (sections[currentSectionIndex]?.content || '');
-    if (!searchQuery.trim()) {
-      setSearchMatches([]);
-      setSearchMatchIndex(0);
-      return;
-    }
-    const q = searchQuery.toLowerCase();
-    const lower = activeContent.toLowerCase();
-    const indices: number[] = [];
-    let pos = 0;
-    while ((pos = lower.indexOf(q, pos)) !== -1) {
-      indices.push(pos);
-      pos += Math.max(1, q.length);
-    }
-    setSearchMatches(indices);
-    setSearchMatchIndex(prev => indices.length === 0 ? 0 : Math.min(prev, indices.length - 1));
-  }, [searchQuery, textBuffer, sections, currentSectionIndex, isEditing]);
 
   const scrollToCurrentMatch = (targetIdx: number, matches: number[]) => {
     if (matches.length === 0 || targetIdx < 0 || targetIdx >= matches.length) return;
@@ -4106,19 +4196,15 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       const el = textareaRef.current;
       // Only reset height to auto if content length decreased (e.g. deletion)
       if (textBuffer.length < prevTextBufferLengthRef.current - 5) {
-        el.style.height = 'auto';
+        el.style.setProperty('height', 'auto');
       }
       prevTextBufferLengthRef.current = textBuffer.length;
       const targetHeight = Math.max(400, el.scrollHeight);
       if (Math.abs(el.clientHeight - targetHeight) > 8) {
-        el.style.height = `${targetHeight}px`;
+        el.style.setProperty('height', `${targetHeight}px`);
       }
     }
   }, [isEditing, textBuffer, currentSectionIndex]);
-
-  const handleTextBufferChange = (val: string) => {
-    setTextBuffer(val);
-  };
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const newVal = e.target.value;
@@ -4395,8 +4481,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     // Clean existing marker and append new marker
     const newLine = updateMediaMarker(line, newAlign, newSize);
 
-    lines[finalIdx] = newLine;
-    const newContent = lines.join('\n');
+    const updatedLines = lines.map((entry, index) => index === finalIdx ? newLine : entry);
+    const newContent = updatedLines.join('\n');
 
     const isMedia = isMediaLine(newLine);
     setIsTargetingMedia(isMedia);
@@ -5016,7 +5102,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                 {activeMediaOverlay.mediaType === 'visual' && (
                   <button
                     type="button"
-                    onClick={() => setViewingVisualId(activeMediaOverlay.identifier)}
+                    onClick={() => openVisualViewer(activeMediaOverlay.identifier)}
                     className="text-xs flex items-center gap-1.5 py-1.5 px-3 rounded-xl bg-gradient-to-b from-[#f4f6f9] to-[#c6ccd6] text-neutral-900 font-bold hover:from-white hover:to-[#dde2ea] transition-all shadow-md shadow-black/30 min-h-[36px]"
                     title="Open the full-screen visual viewer"
                   >
@@ -5462,6 +5548,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                           {/* Media preview held cleanly without noisy text */}
                           {seg.media.type === 'video' && seg.media.videoId ? (
                             <div className="relative rounded-xl overflow-hidden border border-white/10 shrink-0 h-14 sm:h-16 aspect-video bg-black flex items-center justify-center shadow-md">
+                              {/* YouTube's remote thumbnail is a small preview, not an optimized LCP image. */}
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={`https://img.youtube.com/vi/${seg.media.videoId}/mqdefault.jpg`}
                                 alt="Video preview"
@@ -5475,7 +5563,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => setViewingVisualId(seg.media!.visualId!)}
+                                onClick={() => openVisualViewer(seg.media!.visualId!)}
                                 className="relative rounded-xl overflow-hidden border border-violet-500/25 shrink-0 h-14 sm:h-16 aspect-video bg-black/50 flex items-center justify-center shadow-md hover:border-violet-400/60 transition-colors"
                                 title="Open visual viewer"
                               >
@@ -5491,6 +5579,8 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                             </div>
                           ) : seg.media.type === 'image' && seg.media.url ? (
                             <div className="relative rounded-xl overflow-hidden border border-white/10 shrink-0 h-14 sm:h-16 max-w-[140px] bg-black/30 flex items-center justify-center shadow-md">
+                              {/* Local Blob URLs and arbitrary note image hosts need a plain img. */}
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
                               <img
                                 src={resolveLocalImage(seg.media.url) || undefined}
                                 alt={seg.media.alt || 'Image preview'}
@@ -5841,7 +5931,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             searchQuery={isSearchOpen ? searchQuery : ''}
             searchMatchIndex={searchMatchIndex}
             onSelectMedia={(media) => setActiveMediaOverlay(media)}
-            onOpenVisual={(id) => setViewingVisualId(id)}
+            onOpenVisual={openVisualViewer}
           />
         )}
       </div>

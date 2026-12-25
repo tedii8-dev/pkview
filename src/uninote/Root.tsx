@@ -3,9 +3,10 @@
 import 'katex/dist/katex.min.css';
 import React, { ErrorInfo, ReactNode, useEffect, useState } from 'react';
 import App from './App';
-import { StoragePermissionPrompt } from './components/StoragePanel';
 import { hydrateLocalStore, reportStorageFailure, requestPersistentStorage } from './lib/localPersistence';
 import { initializeMediaVault } from './utils/mediaStore';
+import { restoreFolderVault } from './lib/folderVault';
+import { restoreFolderVaultData } from './lib/folderVaultSync';
 import { offerPwaUpdate, setupPwa } from './lib/pwa';
 
 class RootErrorBoundary extends React.Component<{ children: ReactNode }, { hasError: boolean; error: Error | null }> {
@@ -61,14 +62,28 @@ export default function Root() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      setupPwa();
-      await hydrateLocalStore();
-      try { await initializeMediaVault(); }
-      catch { reportStorageFailure('Legacy image migration could not complete. The original data was kept; no notes or images were pruned.'); }
-      // Installed apps are usually granted permanent storage silently; plain tabs get the explicit prompt.
-      void requestPersistentStorageIfInstalled();
-      registerServiceWorker();
-      if (!cancelled) setReady(true);
+      try {
+        setupPwa();
+        // Restore the handle before hydrating any store. Permission is queried,
+        // never requested during startup, so this cannot trigger a picker prompt.
+        await restoreFolderVault();
+        await hydrateLocalStore();
+        try { await initializeMediaVault(); }
+        catch { reportStorageFailure('Legacy image migration could not complete. The original data was kept; no notes or images were pruned.'); }
+        await restoreFolderVaultData();
+        // Installed apps may request permanent browser storage silently. Folder
+        // vaulting remains an explicit sidebar choice, not a hidden permission.
+        void requestPersistentStorageIfInstalled();
+      } catch (error) {
+        // A malformed saved handle or a blocked browser database must not leave
+        // the app stuck on its loading screen. Keep the in-memory/browser vault
+        // usable and make the failed destination visible to the user.
+        console.warn('Vault startup restoration was incomplete', error);
+        reportStorageFailure('The saved folder vault could not be restored. Your browser data is still available; reconnect the folder or export a backup.');
+      } finally {
+        registerServiceWorker();
+        if (!cancelled) setReady(true);
+      }
     })();
     return () => { cancelled = true; };
   }, []);
@@ -79,7 +94,6 @@ export default function Root() {
   return (
     <RootErrorBoundary>
       <App />
-      <StoragePermissionPrompt />
     </RootErrorBoundary>
   );
 }

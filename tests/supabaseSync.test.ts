@@ -244,6 +244,17 @@ describe('Supabase backend (Phase 1 + 2)', () => {
       writeLocalValue(`uninote_notes_${uid}`, '[]');
     }
   });
+
+  it('refuses a media row that points outside the owner storage prefix', async () => {
+    const id = `media_${'e'.repeat(64)}.png`;
+    const foreignPath = `another-user/${id}`;
+    storage.set(foreignPath, new Blob(['private'], { type: 'image/png' }));
+    tables.media.push({
+      user_id: uid, id, filename: 'foreign.png', mime: 'image/png', size: 7,
+      storage_path: foreignPath, updated_at: Date.now(),
+    });
+    expect(await sync.fetchVaultBlobFromCloud(uid, id)).toBeNull();
+  });
 });
 
   it('hydrates a visual that exists only in Supabase into the local vault', async () => {

@@ -157,10 +157,10 @@ describe('renderer + structured parser + sanitizer', () => {
     expect(media?.media?.align).toBe('right');
     expect(media?.media?.size).toBe('small');
   });
-  it('sanitizer keeps the visual iframe but forces allow-scripts only', () => {
+  it('sanitizer removes a visual iframe whose blob URL is not app-minted', () => {
     const hostile = `<iframe data-visual-id="${FID}" src="blob:http://localhost/abc" sandbox="allow-scripts allow-same-origin"></iframe>`;
     const out = sanitizeNoteHtml(hostile);
-    expect(out).toContain('sandbox="allow-scripts"');
+    expect(out).not.toContain('<iframe');
     expect(out).not.toContain('allow-same-origin');
   });
   it('sanitizer drops blob iframes without a valid visual id', () => {

@@ -14,6 +14,7 @@ interface Dependencies {
 /** Durable staging is separate from acknowledgement, so failed/time-limited writes remain replayable. */
 export function createAccountSync(deps: Dependencies) {
   const enqueue = createWriteQueue();
+  const retryInFlight = new Map<string, Promise<void>>();
   const warn = (uid: string, message: string | null) => {
     try { deps.assertOwner(uid); } catch { return; }
     deps.warn(message);
@@ -23,7 +24,7 @@ export function createAccountSync(deps: Dependencies) {
   // conflicts: treating them as such produced a false "newer cloud version"
   // warning on every newly created note and left a stale conflict backup.
   const canonical = (value: any): string => {
-    const { isLocalOnly: _localOnly, isImported: _imported, ...item } = value || {};
+    const { isLocalOnly: _localOnly, isImported: _imported, restoreRequested: _restoreRequested, ...item } = value || {};
     const normalize = (entry: any, key = ''): any => {
       if (Array.isArray(entry)) return entry.map(child => normalize(child));
       if (entry && typeof entry === 'object') {
@@ -88,10 +89,30 @@ export function createAccountSync(deps: Dependencies) {
   return {
     stage, commit,
     hasPending: (uid: string, kind: AccountKind, id: string) => pending(uid).some(p => p.kind === kind && p.data.id === id),
-    async retry(uid: string) {
-      deps.assertOwner(uid);
-      await Promise.all(pending(uid).map(p => commit(uid, p.kind, p.data)));
-      if (!pending(uid).length && !deps.read(`uninote_conflicts_${uid}`)) warn(uid, null);
+    retry(uid: string): Promise<void> {
+      try { deps.assertOwner(uid); }
+      catch (error) { return Promise.reject(error); }
+      const existing = retryInFlight.get(uid);
+      if (existing) return existing;
+      const run = (async () => {
+        // Auth and online events can request a retry while another one is in
+        // flight. Share that work, and loop so items staged during the batch
+        // are not left behind when the caller reports completion.
+        while (pending(uid).length) {
+          const batch = pending(uid);
+          // A fast failure must not let callers refresh while another queued
+          // commit is still in flight. Surface the first failure afterwards.
+          const results = await Promise.allSettled(batch.map(p => commit(uid, p.kind, p.data)));
+          const failure = results.find(result => result.status === 'rejected') as PromiseRejectedResult | undefined;
+          if (failure) throw failure.reason;
+        }
+        if (!deps.read(`uninote_conflicts_${uid}`)) warn(uid, null);
+      })();
+      retryInFlight.set(uid, run);
+      void run.finally(() => {
+        if (retryInFlight.get(uid) === run) retryInFlight.delete(uid);
+      }).catch(() => undefined);
+      return run;
     },
     merge<T extends AccountItem>(uid: string, kind: AccountKind, local: T[], cloud: T[]): T[] {
       return mergeVersions(local, [...pending(uid).filter(p => p.kind === kind).map(p => p.data as T), ...cloud]);

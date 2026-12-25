@@ -43,9 +43,15 @@ export const renderContent = (text: string) => {
     const imageBlocks: string[] = [];
     const visualBlocks: string[] = [];
 
-    const getPlaceholder = () => `MATHTOKENX${mathBlocks.length}X`;
-    const getYouTubePlaceholder = () => `YOUTUBETOKENX${youtubeBlocks.length}X`;
-    const getImagePlaceholder = () => `IMAGETOKENX${imageBlocks.length}X`;
+    // Placeholders must not be predictable substrings of the note itself. A
+    // literal MATHTOKENX0X in user prose must never be replaced by a math block.
+    let tokenSalt = 0;
+    while (text.includes(`PKNOTETOKEN${tokenSalt}X`)) tokenSalt++;
+    const tokenPrefix = `PKNOTETOKEN${tokenSalt}X`;
+    const token = (kind: 'MATH' | 'YOUTUBE' | 'IMAGE' | 'VISUAL' | 'FENCE', index: number | string) => `${tokenPrefix}${kind}${index}X`;
+    const getPlaceholder = () => token('MATH', mathBlocks.length);
+    const getYouTubePlaceholder = () => token('YOUTUBE', youtubeBlocks.length);
+    const getImagePlaceholder = () => token('IMAGE', imageBlocks.length);
 
 
     // Fence-aware note: [pk-visual] markers shown inside ``` code fences are
@@ -54,7 +60,7 @@ export const renderContent = (text: string) => {
     const fenceBlocks: string[] = [];
     processedText = processedText.replace(/(`{3,})[\s\S]*?\1/g, (match) => {
       fenceBlocks.push(match);
-      return `\n\nFENCETOKENX${fenceBlocks.length - 1}X\n\n`;
+      return `\n\n${token('FENCE', fenceBlocks.length - 1)}\n\n`;
     });
 
     // Park display math BEFORE media extraction so markers used as literal
@@ -101,14 +107,14 @@ export const renderContent = (text: string) => {
           : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
       const aspectStyle = isSimulation || !meta || !displayUrl ? 'aspect-ratio: 16/10; min-height: 220px;' : '';
       const embedHtml = `<div class="media-embed-wrapper visual-embed-wrapper${isSimulation ? ' visual-simulation-wrapper' : ''} block relative rounded-2xl my-4" data-visual-id="${id}" data-visual-title="${escapeAttribute(title)}" data-raw-url="${id}" data-media-type="visual" data-visual-kind="${kind}" data-align="${align}" data-size="${size}" style="width: ${widthPercent}; max-width: 100%; min-width: ${minWidth}; margin-left: ${marginLeft}; margin-right: ${marginRight}; ${aspectStyle}">${inner}<button type="button" class="media-adjust-trigger group/gear pointer-events-auto absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/80 hover:bg-accent hover:text-black text-white/90 border border-white/20 backdrop-blur-md flex items-center justify-center shadow-xl z-30 transition-all cursor-pointer hover:scale-110 active:scale-95" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-align="${align}" data-size="${size}" title="Adjust Visual Size & Alignment" aria-label="Adjust Visual Size & Alignment">${MEDIA_GEAR_ICON_HTML}</button></div>`;
-      const placeholder = `VISUALTOKENX${visualBlocks.length}X`;
+      const placeholder = token('VISUAL', visualBlocks.length);
       visualBlocks.push(embedHtml);
       return `\n\n${placeholder}\n\n`;
     });
 
     // Restore fenced blocks (visual markers inside them stay literal).
     fenceBlocks.forEach((block, i) => {
-      processedText = processedText.replace(`FENCETOKENX${i}X`, () => block);
+      processedText = processedText.replace(token('FENCE', i), () => block);
     });
 
     // Step 0: Extract YouTube video markers
@@ -212,24 +218,25 @@ export const renderContent = (text: string) => {
     let html = marked.parse(processedText, { async: false }) as string;
 
     // Clean up <p> tags wrapping block media placeholders to maintain strict valid block hierarchy
-    html = html.replace(/<p>\s*(YOUTUBETOKENX\d+X|IMAGETOKENX\d+X|VISUALTOKENX\d+X)\s*<\/p>/g, '$1');
+    const blockTokenPattern = `${tokenPrefix}(?:YOUTUBE|IMAGE|VISUAL)\\d+X`;
+    html = html.replace(new RegExp(`<p>\\s*(${blockTokenPattern})\\s*<\\/p>`, 'g'), '$1');
 
     // Strip stray alignment suffixes from prose only, preserving literal examples in math.
     html = html.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '');
 
     // Step 3: Loop through placeholders and re-inject math strings
     mathBlocks.forEach((rawMath, i) => {
-      html = html.replace(`MATHTOKENX${i}X`, () => escapeAttribute(rawMath));
+      html = html.replace(token('MATH', i), () => escapeAttribute(rawMath));
     });
 
     // Step 3.5: Re-inject YouTube embed wrappers
     youtubeBlocks.forEach((embedHtml, i) => {
-      html = html.replace(`YOUTUBETOKENX${i}X`, () => embedHtml);
+      html = html.replace(token('YOUTUBE', i), () => embedHtml);
     });
 
     // Step 3.6: Re-inject Image wrappers
     imageBlocks.forEach((imgHtml, i) => {
-      html = html.replace(`IMAGETOKENX${i}X`, () => imgHtml);
+      html = html.replace(token('IMAGE', i), () => imgHtml);
     });
 
     // Step 4: Hide leaked image references if any
@@ -240,7 +247,7 @@ export const renderContent = (text: string) => {
     // Step 3.55 (moved): visual wrappers are re-injected BEFORE sanitizing so
     // the DOMPurify hook can vet the iframe (sandbox="allow-scripts" only).
     visualBlocks.forEach((embedHtml, i) => {
-      html = html.replace(`VISUALTOKENX${i}X`, () => embedHtml);
+      html = html.replace(token('VISUAL', i), () => embedHtml);
     });
     const withVisuals = html.replace(/<table/g, '<div class="table-wrapper"><table').replace(/<\/table>/g, '</table></div>');
 

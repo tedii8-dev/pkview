@@ -163,7 +163,9 @@ export function stripMarkdownFence(text: string): { text: string; language?: str
   const src = (text || '').replace(/^\uFEFF/, '');
   const match = src.trim().match(/^(`{3,})([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/);
   if (!match) return { text: src, unwrapped: false };
-  return { text: match[3].trim(), language: match[2].toLowerCase() || undefined, unwrapped: true };
+  // Do not trim the code body: leading indentation is significant in Python,
+  // YAML, Makefiles and other suitable source languages.
+  return { text: match[3], language: match[2].toLowerCase() || undefined, unwrapped: true };
 }
 
 const HTML_DOC_RE = /^(?:<\?xml[^>]*>\s*)?(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>])/i;
@@ -267,13 +269,12 @@ export async function repairVisualBlob(
   if (mime === 'text/html') {
     const source = await readBlobText(blob).catch(() => '');
     if (!source) return null;
-    const hygiene = cleanVisualSource(source);
-    // Ordinary HTML keeps its existing hydration behavior. A JavaScript
-    // harness, however, must receive missing bridge/runtime pieces even when
-    // its source hygiene is unchanged so already-saved visuals self-heal.
-    const needsHarnessInstall = isJavaScriptHarness(hygiene.text)
-      && (!hygiene.text.includes('__pkVisualBridge') || !hygiene.text.includes('__pkSafeDocumentWriter'));
-    if (hygiene.text === source && !needsHarnessInstall) return null;
+    const withoutRejectedPatch = stripLegacyVisualRuntimePatch(source);
+    const hygiene = cleanVisualSource(withoutRejectedPatch);
+    // Ordinary HTML keeps native document.write semantics. Only the small
+    // wheel/double-click bridge is installed when it is missing; old synthetic
+    // writer patches are removed from the in-memory display representation.
+    if (hygiene.text === source && hygiene.text.includes('__pkVisualBridge')) return null;
     const withRuntime = injectVisualBridge(hygiene.text);
     if (withRuntime === source) return null;
     return {
@@ -421,6 +422,18 @@ function report(m){try{parent.postMessage({__pkVisualBridge:1,type:'runtime-erro
   }catch(_){}}
 window.addEventListener('error',function(e){var t=e.target;if(t&&t!==window&&(t.tagName==='SCRIPT'||t.tagName==='LINK'||t.tagName==='IMG')){var local=t.getAttribute('src')||t.getAttribute('href')||'';report('Could not load "'+local+'" — include that file in the same ZIP or folder as the simulation.');return;}report((e.message||(e.error&&e.error.message)||'Unknown script error')+(e.lineno?' (line '+e.lineno+')':''));},true);
 window.addEventListener('unhandledrejection',function(e){report('Unhandled promise rejection: '+(e.reason&&e.reason.message||e.reason));});
+function send(m){m.__pkVisualBridge=1;try{parent.postMessage(m,'*');}catch(_){}}
+function point(type,e){send({type:type,pointerId:e.pointerId,x:e.clientX,y:e.clientY,pointerType:e.pointerType||''});}
+function capture(e){try{if(e.target&&e.target.setPointerCapture)e.target.setPointerCapture(e.pointerId);}catch(_){}}
+['pointerdown','pointermove','pointerup','pointercancel'].forEach(function(type){window.addEventListener(type,function(e){if(type==='pointerdown'&&e.pointerType==='mouse'&&e.button!==0)return;if(type==='pointerdown')capture(e);point(type,e);},{passive:true});});
+window.addEventListener('lostpointercapture',function(e){point('lostpointercapture',e);},{passive:true});
+if(!window.PointerEvent){
+  function touchPoint(type,t){send({type:type,pointerId:t.identifier,x:t.clientX,y:t.clientY,pointerType:'touch'});}
+  window.addEventListener('touchstart',function(e){if(e.cancelable)e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointerdown',e.changedTouches[i]);},{passive:false});
+  window.addEventListener('touchmove',function(e){if(e.cancelable)e.preventDefault();for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointermove',e.changedTouches[i]);},{passive:false});
+  window.addEventListener('touchend',function(e){for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointerup',e.changedTouches[i]);},{passive:true});
+  window.addEventListener('touchcancel',function(e){for(var i=0;i<e.changedTouches.length;i++)touchPoint('pointercancel',e.changedTouches[i]);},{passive:true});
+}
 window.addEventListener('wheel',function(e){parent.postMessage({__pkVisualBridge:1,type:'wheel',deltaY:e.deltaY,ctrlKey:!!e.ctrlKey},'*')},{passive:true});
 window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBridge:1,type:'dblclick'},'*')});
 }catch(_){}})();<\/script>`;
@@ -431,55 +444,48 @@ window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBrid
 const FALLBACK_BG_STYLE = '<style>html,body{background:#0c0c0e;color:#e8eaed}</style>';
 
 /**
- * Keep document.write/document.open from producing an off-screen or empty
- * visual. Native document.write appends after a full-height canvas (or opens
- * and clears the document), which looks blank even though the HTML exists.
- * Buffer head-time writes, then put body-time output in a visible, scrollable
- * region ahead of the harness. This is intentionally a runtime primitive, not
- * a repair for any particular diagram or JavaScript snippet.
- *
- * The patch is separate from BRIDGE_SCRIPT so upgrading an old saved visual
- * does not install a second set of wheel/double-click listeners.
+ * Older builds injected a synthetic document.write/document.open replacement.
+ * That changed native browser semantics and was deliberately rejected. Remove
+ * only that exact legacy script when a stored visual is repaired for display;
+ * original bytes remain untouched in the content-addressed vault.
  */
-const VISUAL_RUNTIME_PATCH = `<script>(function(){try{
-window.__pkSafeDocumentWriter=1;
-var pending=[];var output=null;
-function replaceMethod(name,fn){try{Object.defineProperty(document,name,{configurable:true,writable:true,value:fn});}catch(e){try{document[name]=fn;}catch(_){}}}
-function ensureOutput(){if(output&&output.isConnected)return output;output=document.getElementById('__pk_document_output');if(!output){output=document.createElement('div');output.id='__pk_document_output';output.style.cssText='position:relative;z-index:2;max-width:100%;max-height:60vh;max-height:60dvh;overflow:auto;background:#0c0c0e;color:#e8eaed';if(document.body)document.body.insertBefore(output,document.body.firstChild);else if(document.documentElement)document.documentElement.appendChild(output);}return output;}
-function runWrittenScripts(out){var scripts=out.getElementsByTagName('script');for(var i=0;i<scripts.length;i++){var old=scripts[i];if(old.__pkWritten)continue;old.__pkWritten=true;var fresh=document.createElement('script');for(var j=0;j<old.attributes.length;j++){var attr=old.attributes[j];fresh.setAttribute(attr.name,attr.value);}fresh.text=old.text;fresh.__pkWritten=true;if(old.parentNode)old.parentNode.replaceChild(fresh,old);}}
-function writeText(){var text=Array.prototype.join.call(arguments,'');if(!document.body){pending.push(text);return;}var out=ensureOutput();if(out){out.insertAdjacentHTML('beforeend',text);runWrittenScripts(out);}}
-function openDocument(){pending=[];if(output)output.innerHTML='';return document;}
-replaceMethod('write',writeText);replaceMethod('writeln',function(){writeText(Array.prototype.join.call(arguments,'')+'\\n');});replaceMethod('open',openDocument);
-document.addEventListener('DOMContentLoaded',function(){var queued=pending;pending=[];queued.forEach(function(text){writeText(text);});},{once:true});
-}catch(e){}})();<\/script>`;
-
-function isJavaScriptHarness(html: string): boolean {
-  // New harnesses carry an explicit marker. The structural fallback upgrades
-  // harnesses saved before that marker existed, without opting arbitrary HTML
-  // documents into different document.write semantics.
-  return /<body\b[^>]*data-pk-visual-harness=["']js["']/i.test(html)
-    || (/<canvas\b[^>]*id=["']stage-canvas["']/i.test(html)
-      && /window\.__pkCanvas\s*=/.test(html));
+function stripLegacyVisualRuntimePatch(html: string): string {
+  return html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, script =>
+    script.includes('__pkSafeDocumentWriter')
+    && script.includes('__pk_document_output')
+    && script.includes("replaceMethod('write'") ? '' : script,
+  );
 }
 
 export function injectVisualBridge(html: string): string {
-  const needsBridge = !html.includes('__pkVisualBridge');
-  const needsRuntimePatch = isJavaScriptHarness(html) && !html.includes('__pkSafeDocumentWriter');
-  if (!needsBridge && !needsRuntimePatch) return html;
-  const injections = FALLBACK_BG_STYLE + (needsBridge ? BRIDGE_SCRIPT : '') + (needsRuntimePatch ? VISUAL_RUNTIME_PATCH : '');
-  const headOpen = html.match(/<head\b[^>]*>/i);
+  const source = stripLegacyVisualRuntimePatch(html);
+  const oldBridge = /<script\b[^>]*>[\s\S]*?__pkVisualBridge:1[\s\S]*?<\/script\s*>/gi;
+  const existing = source.match(oldBridge)?.[0];
+  if (existing) {
+    // Older stored visuals have wheel/dblclick only. Replace that display-only
+    // bridge with the pointer-capable version; the original Blob is not changed.
+    if (existing.includes("type:'pointerdown'") || existing.includes('type:"pointerdown"')) return source;
+    return source.replace(oldBridge, BRIDGE_SCRIPT);
+  }
+  if (source.includes('__pkVisualBridge')) return source;
+  const injections = FALLBACK_BG_STYLE + BRIDGE_SCRIPT;
+  const headOpen = source.match(/<head\b[^>]*>/i);
   if (headOpen && headOpen.index !== undefined) {
     const at = headOpen.index + headOpen[0].length;
-    return html.slice(0, at) + injections + html.slice(at);
+    return source.slice(0, at) + injections + source.slice(at);
   }
-  const htmlOpen = html.match(/<html\b[^>]*>/i);
+  const htmlOpen = source.match(/<html\b[^>]*>/i);
   if (htmlOpen && htmlOpen.index !== undefined) {
-    // Inject *after* <html> (and thus after any <!doctype>), never before it:
-    // a prepended <head></head><!doctype html><html> chain is invalid markup.
+    // Keep the doctype first and create a real head when the source omitted one.
     const at = htmlOpen.index + htmlOpen[0].length;
-    return html.slice(0, at) + injections + html.slice(at);
+    return source.slice(0, at) + `<head>${injections}</head>` + source.slice(at);
   }
-  return `<head>${FALLBACK_BG_STYLE}</head>` + (needsBridge ? BRIDGE_SCRIPT : '') + (needsRuntimePatch ? VISUAL_RUNTIME_PATCH : '') + html;
+  const doctype = source.match(/^\s*<!doctype\s+html\b[^>]*>/i);
+  if (doctype && doctype.index === 0) {
+    const at = doctype[0].length;
+    return source.slice(0, at) + `<head>${injections}</head>` + source.slice(at);
+  }
+  return `<head>${injections}</head>` + source;
 }
 
 /** Wrap an HTML fragment (no <html> shell) in a minimal runnable document. */
@@ -601,15 +607,21 @@ export async function prepareVisualBlob(input: {
   title?: string;
   kindHint?: VisualKind;
 }): Promise<PreparedVisual> {
-  const filename = input.filename || (input.file instanceof File ? input.file.name : '');
+  const filename = input.filename || (typeof File !== 'undefined' && input.file instanceof File ? input.file.name : '');
   const declaredMime = input.file?.type || '';
   if (input.file && input.file.size > MAX_VISUAL_BYTES) throw new Error('Visual exceeds the 25 MB limit.');
+  // Do not decode binary images as text merely to classify them. A Blob may
+  // have no filename (for example a drag/drop or backup restore), so its MIME
+  // is enough to select the image path and preserve the original bytes.
   let text = input.text;
-  if (text === undefined && input.file) text = await input.file.text().catch(() => undefined);
+  const declaredType = (input.file?.type || '').toLowerCase().split(';')[0].trim();
+  if (text === undefined && input.file && (!declaredType.startsWith('image/') || declaredType === 'image/svg+xml')) {
+    text = await input.file.text().catch(() => undefined);
+  }
   const unwrapped = text !== undefined ? stripMarkdownFence(text) : null;
   if (unwrapped?.unwrapped) text = unwrapped.text;
 
-  const byName = filename ? classifyByName(filename, declaredMime) : null;
+  const byName = (filename || declaredMime) ? classifyByName(filename, declaredMime) : null;
   // A known programming-language extension is authoritative: never sniff a
   // .cpp/.py/.java file's contents into a runnable harness. Extensionless
   // and .txt inputs still get content detection.

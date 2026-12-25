@@ -42,9 +42,10 @@ describe('simulation preview visibility + white sliver accent', () => {
 
   it('gives a mislabeled text/html record the simulation card and sliver', async () => {
     // Simulate a legacy record whose stored kind was 'diagram' but MIME is HTML.
-    const id = 'visual_' + 'e'.repeat(64) + '.html';
-    const { registerLocalVisualAs, getLocalVisualMeta } = await import('../src/uninote/lib/visualsStore');
-    await registerLocalVisualAs(id, new Blob(['<!doctype html><html><body><canvas></canvas></body></html>'], { type: 'text/html' }), {
+    const { registerLocalVisualAs, getLocalVisualMeta, computeVisualId } = await import('../src/uninote/lib/visualsStore');
+    const blob = new Blob(['<!doctype html><html><body><canvas></canvas></body></html>'], { type: 'text/html' });
+    const id = await computeVisualId(blob, 'html');
+    await registerLocalVisualAs(id, blob, {
       kind: 'diagram', mime: 'text/html', sourceKind: 'html', title: 'Dynamo',
     });
     expect(getLocalVisualMeta(id)?.kind).toBe('diagram');

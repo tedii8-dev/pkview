@@ -23,8 +23,9 @@ import {
   getLocalMediaBlob, registerLocalBlob, sanitizeContentImages, blobToDataUrl,
   dataUrlToBlob, setCloudMediaFetcher,
 } from './utils/mediaStore';
-import { getLocalVisualRecord, setCloudVisualFetcher } from './lib/visualsStore';
+import { getLocalVisualRecord, matchesVisualIdDigest, setCloudVisualFetcher } from './lib/visualsStore';
 import { loadGuestFolders, saveGuestFolders, loadGuestNotes, saveGuestNotes } from './demoData';
+import { addToTrash, listTrash, removeFromTrash } from './lib/trash';
 
 export interface AuthUser {
   uid: string;
@@ -47,6 +48,8 @@ export interface NoteSection { id: string; title: string; content: string }
 export interface Note {
   id: string; folderId: string; title: string; sections: NoteSection[];
   createdAt: any; updatedAt?: any; deletedAt?: number; isLocalOnly?: boolean; isImported?: boolean;
+  /** Internal outbox marker: an explicit restore may clear a cloud tombstone. */
+  restoreRequested?: boolean;
 }
 
 export const getTimestampMs = timestampMs;
@@ -282,8 +285,11 @@ const accountSync = createAccountSync({
     check(readErr, `Read ${kind}`);
     const remote = remoteRow ? (kind === 'notes' ? noteFromRow(remoteRow as NoteRow) : folderFromRow(remoteRow as FolderRow)) : null;
     // Conflict rule matches the former Firestore transaction: tombstones and
-    // newer cloud versions are never overwritten by stale local edits.
-    if (remote && (remote.deletedAt || version(remote) > version(data))) return remote;
+    // newer cloud versions are never overwritten by stale local edits. The
+    // explicit restore marker is the only exception for clearing a tombstone.
+    const restoring = kind === 'notes' && Boolean((data as Note).restoreRequested) && !data.deletedAt;
+    if (remote && ((remote.deletedAt && !restoring)
+      || (version(remote) > version(data) && !(restoring && remote.deletedAt)))) return remote;
     const row = kind === 'notes' ? noteToRow(uid, data as Note) : folderToRow(uid, data as Folder);
     if (kind === 'notes') {
       const { data: savedRow, error: writeErr } = await sb.from('notes').upsert(row as ReturnType<typeof noteToRow>, { onConflict: 'id' }).select('*').single();
@@ -366,27 +372,45 @@ export const moveFolder = async (userId: string, folderId: string, newParentId: 
 export const deleteFolderRecursive = async (userId: string, folderId: string): Promise<void> => {
   assertOwner(userId);
   const sb = getSupabase();
-  const [folderRes, noteRes] = await withTimeout((async () => Promise.all([
-    await sb.from('folders').select('*').eq('user_id', userId),
-    await sb.from('notes').select('*').eq('user_id', userId),
-  ] as const))(), 15000, 'Read folder subtree');
-  check(folderRes.error, 'Read folders'); check(noteRes.error, 'Read notes');
-  const cloudFolders = (folderRes.data || []).map(row => folderFromRow(row as FolderRow));
-  const cloudNotes = (noteRes.data || []).map(row => noteFromRow(row as NoteRow));
-  const folders = mergeWithOutbox(userId, 'folders', loadGuestFolders(userId), cloudFolders);
-  const notes = mergeWithOutbox(userId, 'notes', loadGuestNotes(userId), cloudNotes);
-  const tree = new Map(cloudFolders.map(folder => [folder.id, folder]));
-  loadGuestFolders(userId).forEach(folder => tree.set(folder.id, folder));
+  let cloudFolders: Folder[] = [];
+  let cloudNotes: Note[] = [];
+  try {
+    const [folderRes, noteRes] = await withTimeout((async () => Promise.all([
+      await sb.from('folders').select('*').eq('user_id', userId),
+      await sb.from('notes').select('*').eq('user_id', userId),
+    ] as const))(), 15000, 'Read folder subtree');
+    check(folderRes.error, 'Read folders'); check(noteRes.error, 'Read notes');
+    cloudFolders = (folderRes.data || []).map(row => folderFromRow(row as FolderRow));
+    cloudNotes = (noteRes.data || []).map(row => noteFromRow(row as NoteRow));
+  } catch (error) {
+    if (currentUser?.uid !== userId) throw error;
+    setCloudWarning('Cloud folder data is unavailable. The known local subtree was deleted; use Retry cloud sync when connected.');
+  }
+  const localFolders = loadGuestFolders(userId);
+  const localNotes = loadGuestNotes(userId);
+  const folders = mergeWithOutbox(userId, 'folders', localFolders, cloudFolders);
+  const notes = mergeWithOutbox(userId, 'notes', localNotes, cloudNotes);
+  const tree = new Map<string, Folder>();
+  [...cloudFolders, ...folders, ...localFolders].forEach(folder => tree.set(folder.id, folder));
   const ids = collectFolderIds([...tree.values()], folderId);
   const now = Date.now();
   const deletions: { kind: Kind; data: Item }[] = [
     ...notes.filter(note => ids.has(note.folderId)).map(note => ({ kind: 'notes' as const, data: { ...note, updatedAt: Math.max(now, version(note) + 1), deletedAt: now } })),
     ...folders.filter(folder => ids.has(folder.id)).map(folder => ({ kind: 'folders' as const, data: { ...folder, updatedAt: Math.max(now, version(folder) + 1), deletedAt: now } })),
   ];
+  // Keep trash copies for direct API callers as well as the App caller. This
+  // makes late editor flushes safe after both note and recursive deletes.
+  for (const note of notes.filter(note => ids.has(note.folderId))) addToTrash(userId, note, now);
+  // Stage every known tombstone before attempting any network write.
   for (const entry of deletions) stageWrite(userId, entry.kind, entry.data);
-  saveGuestNotes(loadGuestNotes(userId).filter(note => !ids.has(note.folderId)), userId);
-  saveGuestFolders(loadGuestFolders(userId).filter(folder => !ids.has(folder.id)), userId);
-  await withTimeout(Promise.all(deletions.map(entry => commitStaged(userId, entry.kind, entry.data))), 15000, 'Delete folder subtree');
+  saveGuestNotes(localNotes.filter(note => !ids.has(note.folderId)), userId);
+  saveGuestFolders(localFolders.filter(folder => !ids.has(folder.id)), userId);
+  try {
+    await withTimeout(Promise.all(deletions.map(entry => commitStaged(userId, entry.kind, entry.data))), 15000, 'Delete folder subtree');
+  } catch (error) {
+    if (currentUser?.uid !== userId) throw error;
+    setCloudWarning('Cloud folder deletion is pending. Known local items were removed; use Retry cloud sync when connected.');
+  }
 };
 
 /* --------------------------- Note operations --------------------------- */
@@ -418,37 +442,77 @@ export const getNotes = async (userId: string, folderId: string): Promise<Note[]
 export const createNote = async (userId: string, folderId: string, title: string, sections?: NoteSection[]): Promise<Note> =>
   saveNoteDirect(userId, { id: `note_${crypto.randomUUID()}`, folderId: folderId || 'general', title, sections: sections?.length ? sections : [{ id: 's1', title: 'Introduction', content: '' }], createdAt: Date.now() });
 
-export const saveNoteDirect = async (userId: string, note: Note): Promise<Note> => {
+const stageNote = (userId: string, note: Note, restore = false): Note => {
   assertOwner(userId);
   const current = loadGuestNotes(userId);
-  const targetVersion = Math.max(Date.now(), version(note) + 1, (version(current.find(n => n.id === note.id) || note)) + 1);
-  const data: Note = { ...note, title: (note.title || 'Untitled Note').slice(0, 300), updatedAt: targetVersion, isLocalOnly: false, isImported: false };
+  const existing = current.find(n => n.id === note.id);
+  const { restoreRequested: _previousRestore, ...base } = note;
+  const explicitRestore = restore || Boolean(note.restoreRequested || existing?.restoreRequested);
+  // A late editor flush must not resurrect a note that is already in Trash.
+  // Explicit restore is the only non-tombstone write allowed to clear it.
+  if (!note.deletedAt && !explicitRestore && listTrash(userId).some(entry => entry.note.id === note.id)) {
+    throw new Error('Note is deleted. Restore it from Trash before editing.');
+  }
+  const targetVersion = Math.max(Date.now(), version(note) + 1, (version(existing || note)) + 1);
+  // Keep an outstanding offline restore alive across subsequent edits. A new
+  // tombstone supersedes it; an explicit restore opts back in.
+  const keepRestore = !note.deletedAt && explicitRestore;
+  const data: Note = {
+    ...base, title: (note.title || 'Untitled Note').slice(0, 300), updatedAt: targetVersion,
+    isLocalOnly: false, isImported: false, ...(keepRestore ? { restoreRequested: true } : {}),
+  };
   stageWrite(userId, 'notes', data);
   saveGuestNotes([data, ...current.filter(n => n.id !== note.id)], userId);
-  // Large notes (images + code + Markdown) can take longer than 15 s on slow
-  // mobile uplinks; the local mirror + outbox are already committed, so a longer
-  // cloud wait simply avoids a false timeout warning while upload continues.
-  return withTimeout(commitStaged(userId, 'notes', data) as Promise<Note>, 30000, 'saveNoteDirect');
+  return data;
 };
 
-export const saveFolderDirect = async (userId: string, folder: Folder): Promise<Folder> => {
+/** Stage without waiting for a network; useful for bulk guest migration. */
+export const stageNoteForSync = (userId: string, note: Note): Note => stageNote(userId, note);
+
+export const saveNoteDirect = async (userId: string, note: Note, options: { restore?: boolean } = {}): Promise<Note> => {
+  const data = stageNote(userId, note, options.restore);
+  // Large notes (images + code + Markdown) can take longer than 15 s on slow
+  // mobile uplinks. The local mirror + outbox are already durable, so a cloud
+  // failure is reported as pending rather than discarding the local result.
+  try {
+    return await withTimeout(commitStaged(userId, 'notes', data) as Promise<Note>, 30000, 'saveNoteDirect');
+  } catch (error) {
+    if (currentUser?.uid !== userId) throw error;
+    setCloudWarning('Cloud sync is pending. The note is saved in this browser; use Retry cloud sync when connected.');
+    return data;
+  }
+};
+
+const stageFolder = (userId: string, folder: Folder): Folder => {
   assertOwner(userId);
   const current = loadGuestFolders(userId);
   const data: Folder = { ...folder, name: (folder.name.trim() || 'Untitled Folder').slice(0, 200), parentId: folder.parentId || null, updatedAt: Math.max(Date.now(), version(folder), version(current.find(f => f.id === folder.id) || folder) + 1) };
   stageWrite(userId, 'folders', data);
   saveGuestFolders([...current.filter(f => f.id !== folder.id), data], userId);
-  return withTimeout(commitStaged(userId, 'folders', data) as Promise<Folder>, 15000, 'saveFolderDirect');
+  return data;
 };
 
-/** Clear the tombstone explicitly (PostgREST `is:null`) before replaying the note. */
+/** Stage a folder without waiting for a network; useful for bulk migration. */
+export const stageFolderForSync = (userId: string, folder: Folder): Folder => stageFolder(userId, folder);
+
+export const saveFolderDirect = async (userId: string, folder: Folder): Promise<Folder> => {
+  const data = stageFolder(userId, folder);
+  try {
+    return await withTimeout(commitStaged(userId, 'folders', data) as Promise<Folder>, 15000, 'saveFolderDirect');
+  } catch (error) {
+    if (currentUser?.uid !== userId) throw error;
+    setCloudWarning('Cloud sync is pending. The folder is saved in this browser; use Retry cloud sync when connected.');
+    return data;
+  }
+};
+
+/** Restore locally first; the outbox marker lets a later retry clear a tombstone. */
 export const restoreDeletedNote = async (userId: string, note: Note): Promise<Note> => {
-  assertOwner(userId);
-  const { error } = await getSupabase().from('notes')
-    .update({ deleted_at: null }).eq('id', note.id).eq('user_id', userId);
-  check(error, 'Restore note');
-  const clean: Note = { ...note, updatedAt: Date.now(), isLocalOnly: false, isImported: false };
+  const clean: Note = { ...note, updatedAt: Math.max(Date.now(), version(note) + 1), isLocalOnly: false, isImported: false };
   delete (clean as any).deletedAt;
-  return saveNoteDirect(userId, clean);
+  const restored = await saveNoteDirect(userId, clean, { restore: true });
+  removeFromTrash(userId, note.id);
+  return restored;
 };
 
 export const updateNote = async (userId: string, noteId: string, data: Partial<Note>): Promise<void> => {
@@ -458,13 +522,22 @@ export const updateNote = async (userId: string, noteId: string, data: Partial<N
 };
 
 export const deleteNote = async (userId: string, noteId: string): Promise<void> => {
-  assertOwner(userId);
   const current = loadGuestNotes(userId);
   const note = current.find(n => n.id === noteId);
-  const tombstone: Note = { ...(note || { id: noteId, title: 'Deleted note', folderId: 'general', sections: [], createdAt: Date.now() }), updatedAt: Math.max(Date.now(), version(note || { id: noteId }) + 1), deletedAt: Date.now() };
-  stageWrite(userId, 'notes', tombstone);
+  const tombstone = stageNote(userId, {
+    ...(note || { id: noteId, title: 'Deleted note', folderId: 'general', sections: [], createdAt: Date.now() }),
+    updatedAt: Math.max(Date.now(), version(note || { id: noteId }) + 1), deletedAt: Date.now(),
+  } as Note);
+  // Keep a durable local tombstone even after the cloud acknowledgement clears
+  // the outbox. This also blocks late editor flushes from resurrecting it.
+  addToTrash(userId, note || tombstone, tombstone.deletedAt);
   saveGuestNotes(current.filter(n => n.id !== noteId), userId);
-  await withTimeout(commitStaged(userId, 'notes', tombstone), 15000, 'deleteNote');
+  try {
+    await withTimeout(commitStaged(userId, 'notes', tombstone), 15000, 'deleteNote');
+  } catch (error) {
+    if (currentUser?.uid !== userId) throw error;
+    setCloudWarning('Cloud delete is pending. The note is removed in this browser; use Retry cloud sync when connected.');
+  }
 };
 
 export const getNote = async (userId: string, noteId: string): Promise<Note | null> =>
@@ -545,6 +618,8 @@ const readLocalVaultBlob = async (id: string): Promise<CloudBlobMeta | null> => 
 
 /** Upload one local image/visual blob to Supabase Storage + media index (idempotent). */
 export async function uploadVaultBlob(uid: string, id: string, meta?: Partial<CloudBlobMeta>): Promise<string> {
+  if (isVisualId(id)) id = id.toLowerCase();
+  if (!isVisualId(id) && !/^media_[a-zA-Z0-9._-]+$/.test(id)) throw new Error('Invalid vault blob ID');
   const receipt = readMediaMap(mediaReceiptsKey(uid))[id];
   if (receipt) return id;
   return enqueueBlobUpload(`${uid}/${id}`, async () => {
@@ -559,6 +634,12 @@ export async function uploadVaultBlob(uid: string, id: string, meta?: Partial<Cl
     }
     const blob = meta?.blob || local!.blob;
     if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Blob exceeds the 45 MB cloud upload limit');
+    if (isVisualId(id) && !(await matchesVisualIdDigest(blob, id))) {
+      // A legacy/repaired local record may have different bytes under an old
+      // ID. Never overwrite the cloud's original object with those bytes.
+      stageMedia(uid, id);
+      throw new Error('Visual bytes do not match the original content hash; refusing to re-upload repaired bytes under that ID.');
+    }
     const mime = (meta?.mime || local?.mime || blob.type || 'application/octet-stream').toLowerCase();
     const storagePath = `${uid}/${id}`;
     const sb = getSupabase();
@@ -601,6 +682,8 @@ export const uploadImageFile = async (userId: string, file: File | Blob, filenam
 /** Fetch a cloud blob by id and hydrate it into the appropriate local vault. */
 export async function fetchVaultBlobFromCloud(uid: string, id: string): Promise<CloudBlobMeta | null> {
   try {
+    if (isVisualId(id)) id = id.toLowerCase();
+    if (!isVisualId(id) && !/^media_[a-zA-Z0-9._-]+$/.test(id)) return null;
     if (!currentUser || currentUser.uid !== uid || !isSupabaseConfigured) return null;
     const sb = getSupabase();
     const { data: row, error } = await sb.from('media').select('*')
@@ -608,12 +691,24 @@ export async function fetchVaultBlobFromCloud(uid: string, id: string): Promise<
     check(error, 'Read media index');
     if (!row) return null;
     const typed = row as MediaRow;
+    // The index row is owner-scoped by PostgREST, but its path is data too.
+    // Never follow a crafted row to another account's Storage prefix.
+    if (typed.storage_path !== `${uid}/${id}`) {
+      console.warn('Vault media path does not match its owner and ID; download refused for', id);
+      return null;
+    }
     const { data, error: dlErr } = await sb.storage.from(VAULT_BUCKET).download(typed.storage_path);
     check(dlErr, 'Download vault blob');
     if (!data) return null;
     // slice() preserves bytes across Blob realms and sets the indexed MIME
     // without stringifying a foreign Blob (jsdom/Node interop).
     const blob = data.type === typed.mime ? data : data.slice(0, data.size, typed.mime);
+    if (isVisualId(id) && !(await matchesVisualIdDigest(blob, id))) {
+      // Do not acknowledge a corrupt/mismatched object as a receipt. Keeping
+      // it staged allows a later retry instead of permanently hiding it.
+      console.warn('Cloud visual hash mismatch; receipt not recorded for', id);
+      return null;
+    }
     // Cloud already has these exact bytes. Writing the receipt prevents a
     // later note save from re-uploading a locally repaired visual (whose bytes
     // differ from the content-addressed ID) and breaking other devices.
@@ -660,7 +755,11 @@ export const retryMediaUploads = async (uid: string): Promise<void> => {
 
 export const retryAccountSync = async (uid: string): Promise<void> => {
   assertOwner(uid);
-  await Promise.all([retryMediaUploads(uid), accountSync.retry(uid)]);
+  // Wait for both lanes to settle before callers refresh or report success.
+  // Promise.all would reject early while the other lane was still committing.
+  const results = await Promise.allSettled([retryMediaUploads(uid), accountSync.retry(uid)]);
+  const failure = results.find(result => result.status === 'rejected') as PromiseRejectedResult | undefined;
+  if (failure) throw failure.reason;
 };
 
 /** Health of both image and visual references for a set of notes. */

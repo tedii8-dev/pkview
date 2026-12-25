@@ -151,9 +151,9 @@ describe('B — JS / CSS / JSON / prose edge cases (16–25)', () => {
     const p = await prepareVisualBlob({ text: 'const s = "</scr' + 'ipt><script>alert(1)</scr' + 'ipt>";' });
     const doc = await p.blob.text();
     expect(doc).toContain('<\\/script');
-    // Setup, user chunk, bridge, and document-writer runtime are the four
-    // legitimate closing tags; the user string remains escaped.
-    expect((doc.match(/<\/script>/g) || []).length).toBe(4);
+    // Setup, user chunk, and bridge are the three legitimate closing tags;
+    // the user string remains escaped.
+    expect((doc.match(/<\/script>/g) || []).length).toBe(3);
   });
 
   it('18 CSS breakout </style> is escaped', async () => {
@@ -271,11 +271,11 @@ describe('D — preview, viewer and hydration integrity (34–40)', () => {
     expect(html).not.toContain('allow-same-origin');
   });
 
-  it('36 crafted allow-same-origin on visual iframe is stripped', () => {
+  it('36 an unowned visual iframe URL is removed instead of sandboxed', () => {
     const id = `visual_${'a'.repeat(64)}.html`;
     const crafted = `<iframe src="blob:http://localhost/x" data-visual-id="${id}" sandbox="allow-scripts allow-same-origin"></iframe>`;
     const clean = sanitizeNoteHtml(crafted);
-    expect(clean).toContain('sandbox="allow-scripts"');
+    expect(clean).not.toContain('<iframe');
     expect(clean).not.toContain('allow-same-origin');
   });
 
