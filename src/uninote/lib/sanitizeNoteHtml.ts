@@ -117,6 +117,11 @@ export function sanitizeNoteHtml(html: string): string {
     ALLOWED_ATTR: attributes,
     ALLOW_DATA_ATTR: true,
     ALLOW_ARIA_ATTR: false,
+    // DOMPurify v3 URI-checks SVG geometry attributes against ALLOWED_URI_REGEXP,
+    // stripping <path d="..."> (the gear icon's outline, and every SVG diagram's
+    // paths) and leaving only <circle r="3"> — the tiny white "sitting dot".
+    // These attributes are pure geometry/paint data, never URLs.
+    ADD_URI_SAFE_ATTR: ['d', 'viewBox', 'cx', 'cy', 'r', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'width', 'height'],
     FORBID_TAGS: ['script', 'style', 'base', 'form', 'input', 'object', 'embed', 'link', 'meta'],
     FORBID_ATTR: ['srcdoc', 'action', 'formaction', 'id', 'name'],
     SANITIZE_NAMED_PROPS: true,

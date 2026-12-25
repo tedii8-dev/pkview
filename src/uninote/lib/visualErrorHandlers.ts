@@ -22,7 +22,7 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
   const attempted = new Set<string>();
   const onMediaError = (e: Event) => {
     const img = e.target as HTMLImageElement | null;
-    const wrapper = img?.closest?.('.visual-embed-wrapper');
+    const wrapper = img?.closest?.('.visual-embed-wrapper, .image-embed-wrapper, .media-embed-wrapper');
     if (!wrapper) return;
     const src = img.getAttribute('src') || '';
     if (!/^blob:/i.test(src)) {
@@ -30,6 +30,9 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
       return;
     }
     wrapper.classList.add('visual-broken');
+    // Ordinary image embeds (HEIC, corrupt bytes, unsupported codec) get an
+    // honest notice instead of a blank frame; only VS visuals can self-heal.
+    if (!wrapper.classList.contains('visual-embed-wrapper')) return;
     const id = (wrapper.getAttribute('data-visual-id') || '').toLowerCase();
     const guard = `${id}:${src}`;
     if (!id || attempted.has(guard)) return;
@@ -52,6 +55,7 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
           const old = node.querySelector('img');
           if (old) old.replaceWith(frame);
           node.setAttribute('data-visual-kind', 'simulation');
+          node.classList.add('visual-simulation-wrapper');
           node.classList.remove('visual-broken');
         });
         return;
@@ -63,7 +67,7 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
   };
   const onMediaLoad = (e: Event) => {
     const img = e.target as HTMLImageElement | null;
-    const wrapper = img?.closest?.('.visual-embed-wrapper');
+    const wrapper = img?.closest?.('.visual-embed-wrapper, .image-embed-wrapper, .media-embed-wrapper');
     if (wrapper) wrapper.classList.remove('visual-broken');
   };
   container.addEventListener('error', onMediaError, true);
@@ -76,7 +80,7 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
 
 /** Drop stale broken markers whose image has since loaded successfully. */
 export function clearRecoveredVisualErrors(container: HTMLElement): void {
-  container.querySelectorAll('.visual-embed-wrapper.visual-broken').forEach(wrapper => {
+  container.querySelectorAll('.media-embed-wrapper.visual-broken').forEach(wrapper => {
     const img = wrapper.querySelector('img');
     if (img && /^blob:/i.test(img.getAttribute('src') || '') && img.complete && img.naturalWidth > 0) {
       wrapper.classList.remove('visual-broken');

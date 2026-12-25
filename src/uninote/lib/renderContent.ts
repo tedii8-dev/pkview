@@ -87,18 +87,20 @@ export const renderContent = (text: string) => {
       const meta = getLocalVisualMeta(id);
       const displayUrl = resolveLocalVisual(id);
       const { widthPercent, minWidth, marginLeft, marginRight } = getMediaLayoutStyles(align, size, false);
-      const kind = meta?.kind || 'diagram';
+      // MIME is authoritative: a legacy record mislabeled 'diagram' that holds
+      // text/html is still an interactive simulation and gets the simulation
+      // thumbnail card + white-sliver badge.
+      const isSimulation = meta?.mime === 'text/html' || meta?.kind === 'simulation';
+      const kind = isSimulation ? 'simulation' : (meta?.kind || 'diagram');
       const title = meta?.title || 'Visual';
-      const isSimulation = kind === 'simulation' || meta?.mime === 'text/html';
-      const inner = !meta
-        ? `<div class="w-full rounded-2xl border border-white/10 bg-black/40 flex items-center justify-center text-text/40 text-sm" style="aspect-ratio: 16/10;">Loading visual…</div>`
-        : !displayUrl
-          ? `<div class="w-full rounded-2xl border border-white/10 bg-black/40 flex items-center justify-center text-text/40 text-sm" style="aspect-ratio: 16/10;">Loading visual…</div>`
-          : isSimulation
-            ? `<iframe data-visual-id="${id}" src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-2xl pointer-events-auto"></iframe>`
-            : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
-      const aspectStyle = isSimulation || !meta || !displayUrl ? 'aspect-ratio: 16/10;' : '';
-      const embedHtml = `<div class="media-embed-wrapper visual-embed-wrapper block relative rounded-2xl my-4" data-visual-id="${id}" data-visual-title="${escapeAttribute(title)}" data-raw-url="${id}" data-media-type="visual" data-visual-kind="${kind}" data-align="${align}" data-size="${size}" style="width: ${widthPercent}; max-width: 100%; min-width: ${minWidth}; margin-left: ${marginLeft}; margin-right: ${marginRight}; ${aspectStyle}">${inner}<button type="button" class="media-adjust-trigger group/gear pointer-events-auto absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/80 hover:bg-accent hover:text-black text-white/90 border border-white/20 backdrop-blur-md flex items-center justify-center shadow-xl z-30 transition-all cursor-pointer hover:scale-110 active:scale-95" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-align="${align}" data-size="${size}" title="Adjust Visual Size & Alignment" aria-label="Adjust Visual Size & Alignment">${MEDIA_GEAR_ICON_HTML}</button></div>`;
+      const loadingHtml = `<div class="w-full rounded-2xl border border-white/15 bg-black/50 flex flex-col items-center justify-center gap-2 text-text/60 text-sm" style="aspect-ratio: 16/10; min-height: 220px;"><span class="visual-simulation-sliver" aria-hidden="true"></span><span>Loading visual…</span></div>`;
+      const inner = !meta || !displayUrl
+        ? loadingHtml
+        : isSimulation
+          ? `<div class="visual-simulation-card rounded-2xl overflow-hidden border border-white/20 bg-[#0c0c0e] shadow-2xl"><div class="visual-simulation-bar flex items-center gap-2 pl-3 pr-11 py-2 border-b border-white/15 bg-black/75"><span class="visual-simulation-sliver shrink-0" aria-hidden="true"></span><span class="text-[10px] font-bold uppercase tracking-widest text-white/90 shrink-0">Simulation</span><span class="text-xs text-white/60 truncate min-w-0 flex-1">${escapeAttribute(title)}</span><button type="button" class="visual-open-btn shrink-0 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/25 border border-white/20 text-[10px] font-bold uppercase tracking-wide text-white cursor-pointer" data-visual-id="${id}" data-media-type="visual" title="Open full-screen simulation viewer" aria-label="Open full-screen simulation viewer">Open</button></div><div class="visual-simulation-stage relative w-full" style="aspect-ratio: 16/10; min-height: 220px;"><iframe data-visual-id="${id}" src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-b-2xl pointer-events-auto border-0 block"></iframe></div></div>`
+          : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
+      const aspectStyle = isSimulation || !meta || !displayUrl ? 'aspect-ratio: 16/10; min-height: 220px;' : '';
+      const embedHtml = `<div class="media-embed-wrapper visual-embed-wrapper${isSimulation ? ' visual-simulation-wrapper' : ''} block relative rounded-2xl my-4" data-visual-id="${id}" data-visual-title="${escapeAttribute(title)}" data-raw-url="${id}" data-media-type="visual" data-visual-kind="${kind}" data-align="${align}" data-size="${size}" style="width: ${widthPercent}; max-width: 100%; min-width: ${minWidth}; margin-left: ${marginLeft}; margin-right: ${marginRight}; ${aspectStyle}">${inner}<button type="button" class="media-adjust-trigger group/gear pointer-events-auto absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/80 hover:bg-accent hover:text-black text-white/90 border border-white/20 backdrop-blur-md flex items-center justify-center shadow-xl z-30 transition-all cursor-pointer hover:scale-110 active:scale-95" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-align="${align}" data-size="${size}" title="Adjust Visual Size & Alignment" aria-label="Adjust Visual Size & Alignment">${MEDIA_GEAR_ICON_HTML}</button></div>`;
       const placeholder = `VISUALTOKENX${visualBlocks.length}X`;
       visualBlocks.push(embedHtml);
       return `\n\n${placeholder}\n\n`;

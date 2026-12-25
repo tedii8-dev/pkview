@@ -32,6 +32,59 @@ export interface VisualHygieneResult {
   diagnostics: ScriptDiagnostic[];
 }
 
+/**
+ * Harmless normalisation for code copied from chat, IDEs, PDFs or mobile
+ * clipboards: BOM/zero-width characters, Windows line endings, trailing spaces
+ * at the end of lines, and chat blockquote/prompt prefixes. None of these are
+ * valid reasons for a simulation to refuse to parse. Any transformation that
+ * could affect string contents is only accepted when a syntax check confirms
+ * it repairs an otherwise broken script.
+ */
+export function normalizePastedCode(source: string): string {
+  return String(source || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u200B-\u200D]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{4,}/g, '\n\n\n')
+    .trim();
+}
+
+function stripChatPromptPrefixes(source: string): string {
+  return source
+    .split('\n')
+    .map(line => line.replace(/^\s*(?:>\s?|»\s?|\d+\s*\|\s?)/, ''))
+    .join('\n');
+}
+
+/** Remove trailing commas in object/array/call lists (syntax-gated by caller). */
+function removeTrailingCommas(source: string): string {
+  return source.replace(/,([ \t\r\n]*[}\])])/g, '$1');
+}
+
+function repairJsonSource(source: string): { text: string; repaired: boolean; diagnostics: ScriptDiagnostic[] } {
+  const cleaned = stripChatArtifacts(source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'));
+  const trial = (candidate: string): string | null => {
+    try { JSON.parse(candidate); return candidate; } catch { return null; }
+  };
+  const candidates = [
+    cleaned,
+    normalizePastedCode(cleaned),
+    stripChatPromptPrefixes(cleaned),
+    removeTrailingCommas(cleaned),
+    removeTrailingCommas(normalizePastedCode(stripChatPromptPrefixes(cleaned))),
+    cleaned.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"'),
+  ];
+  for (const candidate of candidates) {
+    const ok = trial(candidate);
+    if (ok !== null) return { text: ok, repaired: ok !== source, diagnostics: [] };
+  }
+  try { JSON.parse(cleaned); return { text: cleaned, repaired: cleaned !== source, diagnostics: [] }; }
+  catch (error) {
+    return { text: cleaned, repaired: cleaned !== source, diagnostics: [{ message: error instanceof Error ? error.message : String(error) }] };
+  }
+}
+
 const CHATTER_LINES = [
   /^\s*use code with caution\.?\s*$/i,
   /^\s*(?:here(?:'s| is)|this is)\s+(?:the\s+|your\s+|a\s+)?(?:complete\s+|full\s+|updated\s+|corrected\s+)?(?:html|svg|code|script|simulation|file|snippet|example)(?:\s+code)?(?:\s+for\s+[^\n]*)?\s*[:.!]?\s*$/i,
@@ -171,19 +224,35 @@ function repairTemplateLiterals(source: string): string {
   }).join('\n');
 }
 
-function repairScriptSource(source: string): { text: string; repaired: boolean; diagnostics: ScriptDiagnostic[] } {
-  const cleaned = stripChatArtifacts(source);
+function repairScriptSource(source: string, syntaxCheck = true): { text: string; repaired: boolean; diagnostics: ScriptDiagnostic[] } {
+  const cleaned = stripChatArtifacts(source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'));
+  if (!syntaxCheck) {
+    // CSS and other non-JS text: normalise harmless clipboard whitespace and
+    // chat chatter, never run a JS parser over a stylesheet.
+    return { text: normalizePastedCode(cleaned), repaired: normalizePastedCode(cleaned) !== source, diagnostics: [] };
+  }
   let best = cleaned;
   const initial = checkJsSyntax(best);
   let diagnostics = initial ? [initial] : [];
 
   if (initial) {
+    const smartQuotes = (value: string) => value.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
+    // Tolerant, low-risk repairs first: trailing spaces, chat prompt prefixes,
+    // zero-width characters and trailing commas are common copy mistakes.
+    const tolerant = [
+      normalizePastedCode(best),
+      stripChatPromptPrefixes(best),
+      removeTrailingCommas(best),
+      removeTrailingCommas(normalizePastedCode(best)),
+      removeTrailingCommas(normalizePastedCode(stripChatPromptPrefixes(best))),
+    ];
     const candidates = [
+      ...tolerant,
       decodeCommonEntities(best),
-      best.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"'),
+      smartQuotes(best),
       repairTemplateLiterals(best),
-    ].flatMap(first => [first, repairTemplateLiterals(first), decodeCommonEntities(first)])
-      .map(candidate => candidate.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"'));
+    ].flatMap(first => [first, normalizePastedCode(first), repairTemplateLiterals(first), decodeCommonEntities(first), removeTrailingCommas(first)])
+      .map(candidate => smartQuotes(candidate));
     for (const candidate of candidates) {
       if (candidate === best) continue;
       const diag = checkJsSyntax(candidate);
@@ -233,8 +302,16 @@ export function cleanVisualSource(source: string, classified?: ClassifiedVisual 
     const result = inspectVisualScripts(chatterStripped);
     return { ...result, repaired: result.repaired || result.text !== source };
   }
-  if (kind.sourceKind === 'js' || kind.sourceKind === 'css' || kind.sourceKind === 'json') {
-    const result = repairScriptSource(chatterStripped);
+  if (kind.sourceKind === 'js') {
+    const result = repairScriptSource(chatterStripped, true);
+    return { ...result, repaired: result.repaired || result.text !== source };
+  }
+  if (kind.sourceKind === 'css') {
+    const result = repairScriptSource(chatterStripped, false);
+    return { ...result, repaired: result.repaired || result.text !== source };
+  }
+  if (kind.sourceKind === 'json') {
+    const result = repairJsonSource(chatterStripped);
     return { ...result, repaired: result.repaired || result.text !== source };
   }
   return { text: chatterStripped, repaired: chatterStripped !== source, diagnostics: [] };
@@ -246,7 +323,7 @@ export function cleanVisualSource(source: string, classified?: ClassifiedVisual 
  * or a short code snippet must NOT be hijacked into the visual vault.
  */
 export function detectRunnableCodePaste(text: string): ClassifiedVisual | null {
-  const raw = String(text || '').trim();
+  const raw = normalizePastedCode(text);
   if (!raw || raw.length < 40) return null;
   const cleaned = stripChatArtifacts(extractCodeFence(raw)).trim();
   const classified = detectVisualFromText(cleaned);

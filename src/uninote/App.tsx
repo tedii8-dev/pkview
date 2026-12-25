@@ -369,8 +369,8 @@ export default function App() {
       }
       void checkMediaHealth(uid, allNotes).then(health => {
         if (!isCurrent()) return;
-        if (health.missing.length) setCloudWarning(`${health.missing.length} image(s) in your notes could not be found in this browser or in your cloud backup. The notes and their layout are intact; re-insert those images to restore them.`);
-        else if (health.pending.length) setCloudWarning(`${health.pending.length} image upload(s) are still pending. Use Retry cloud sync when connected.`);
+        if (health.missing.length) setCloudWarning(`${health.missing.length} image(s) or visual(s) in your notes could not be found in this browser or in your cloud backup. The notes and their layout are intact; re-insert those items to restore them.`);
+        else if (health.pending.length) setCloudWarning(`${health.pending.length} image/visual upload(s) are still pending. Use Retry cloud sync when connected.`);
       }).catch(() => undefined);
       // Refresh a stale cached deep link only after flushing any intervening edit.
       const open = selectedNoteRef.current;
@@ -564,6 +564,17 @@ export default function App() {
       window.removeEventListener('beforeunload', protectPendingMedia);
       syncUnsubRef.current?.();
     };
+  }, []);
+  // Reconnecting after offline work should drain staged notes/folders/blobs
+  // automatically, without forcing the user to find "Retry cloud sync".
+  useEffect(() => {
+    const onOnline = () => {
+      if (hasPendingLocalWrites()) retryPendingWrites();
+      const uid = accountUidRef.current;
+      if (uid) void retryAccountSync(uid).catch(() => undefined);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
   }, []);
   useEffect(() => { if (storageWarning) showToast(storageWarning, 'error'); }, [storageWarning, showToast]);
 
@@ -3016,6 +3027,7 @@ interface MarkdownPreviewProps {
   searchQuery?: string;
   searchMatchIndex?: number;
   onSelectMedia?: (target: ActiveMediaTarget) => void;
+  onOpenVisual?: (id: string) => void;
 }
 
 // Bulletproof detection for media lines (handles complex URLs, query params, parens in URLs)
@@ -3047,7 +3059,7 @@ export const LatexBlockView: React.FC<{ formula: string; displayMode?: boolean }
 });
 
 // Memoized High-Performance Markdown Preview Component
-const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia }: MarkdownPreviewProps) => {
+const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia, onOpenVisual }: MarkdownPreviewProps) => {
   const mediaRevision = useMediaRevision();
   const visualRevision = useVisualRevision();
   const renderRef = useRef<HTMLDivElement>(null);
@@ -3071,6 +3083,17 @@ const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', sear
     const handleMediaClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
       if (!target) return;
+
+      const openBtn = target.closest('.visual-open-btn') as HTMLElement | null;
+      if (openBtn) {
+        const visualId = (openBtn.getAttribute('data-visual-id') || '').toLowerCase();
+        if (visualId) {
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenVisual?.(visualId);
+          return;
+        }
+      }
 
       const triggerBtn = target.closest('.media-adjust-trigger') as HTMLElement | null;
       const mediaWrapper = target.closest('.media-embed-wrapper') as HTMLElement | null;
@@ -4181,6 +4204,13 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
         const text = richCode
           ? fencedCodeBlock(plain)
           : html ? new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced' }).turndown(html) : plain;
+        // A multi-megabyte plain-text dump in one section freezes marked/KaTeX
+        // on phones. Runnable code (>40 chars with HTML/JS markers) is already
+        // routed to the visual vault above and is unaffected by this guard.
+        if (text.length > 2_000_000) {
+          showToast?.('That paste is too large for one note section (2 MB). Split it into smaller sections or import it as a backup.', 'error');
+          return;
+        }
         insertForSection(anchor, text.includes('data:image/') ? await sanitizeContentImages(text) : text);
       }
     } catch (error: any) { showToast?.('Paste could not be saved: ' + error.message, 'error'); }
@@ -5410,6 +5440,9 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                                 title="Open visual viewer"
                               >
                                 <span className="flex flex-col items-center gap-0.5 text-violet-300">
+                                  {seg.media.kind === 'simulation' && (
+                                    <span className="absolute top-1 right-1 w-[3px] h-3.5 rounded-full bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)]" aria-hidden="true" />
+                                  )}
                                   <MonitorPlay className="w-5 h-5" />
                                   <span className="text-[9px] font-bold uppercase tracking-wide">{seg.media.kind || 'Visual'}</span>
                                 </span>
@@ -5767,6 +5800,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             searchQuery={isSearchOpen ? searchQuery : ''}
             searchMatchIndex={searchMatchIndex}
             onSelectMedia={(media) => setActiveMediaOverlay(media)}
+            onOpenVisual={(id) => setViewingVisualId(id)}
           />
         )}
       </div>

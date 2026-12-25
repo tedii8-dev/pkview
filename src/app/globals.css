@@ -858,11 +858,64 @@ mark.search-match-active {
   .backdrop-blur-xl, .backdrop-blur-md { backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
 }
 
-/* Broken visual blob: replace the browser's raw alt-text with an actionable
-   notice (the gear / Open Visual path still exposes source + download). */
-.visual-embed-wrapper.visual-broken > img { display: none; }
-.visual-embed-wrapper.visual-broken::before {
-  content: 'Visual file could not be displayed — click to open the viewer for source and download';
+/* Interactive simulation thumbnails: always show a framed, labelled live
+   preview with a bright white sliver accent, even on mobile browsers that
+   ignore aspect-ratio or start with a blank canvas. */
+.visual-simulation-wrapper { min-height: 220px; }
+.visual-simulation-card {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 18px 36px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(0, 0, 0, 0.5);
+}
+.visual-simulation-sliver {
+  display: inline-block;
+  width: 3px;
+  height: 14px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
+  flex-shrink: 0;
+}
+.visual-simulation-stage { min-height: 220px; background: #0c0c0e; }
+.visual-simulation-stage iframe { border: 0; display: block; width: 100%; height: 100%; min-height: 220px; }
+/* The circular "sitting" dot on a simulation carries a white sliver so it is
+   instantly distinguishable from ordinary image / video media dots. */
+.visual-simulation-wrapper > .media-adjust-trigger,
+.visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger {
+  background-color: #050507 !important;
+  border: 1.5px solid rgba(255, 255, 255, 0.9) !important;
+  color: #ffffff !important;
+  overflow: hidden;
+}
+.visual-simulation-wrapper > .media-adjust-trigger svg,
+.visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger svg {
+  color: #ffffff !important;
+  stroke: #ffffff !important;
+}
+.visual-simulation-wrapper > .media-adjust-trigger::after,
+.visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 3px;
+  width: 3px;
+  height: 11px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 0 7px rgba(255, 255, 255, 0.95);
+  pointer-events: none;
+}
+.visual-simulation-wrapper > .media-adjust-trigger:hover::after,
+.visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger:hover::after {
+  background: #000000;
+  box-shadow: none;
+}
+
+/* Broken image/visual blob: replace the browser's raw alt-text with an
+   actionable notice (the gear / Open Visual path still exposes source +
+   download for visuals). */
+.media-embed-wrapper.visual-broken > img { display: none; }
+.media-embed-wrapper.visual-broken::before {
+  content: 'This image or visual could not be displayed — use the gear icon for options or re-insert it';
   display: flex;
   align-items: center;
   justify-content: center;

@@ -344,7 +344,11 @@ export function detectVisualFromText(text: string): ClassifiedVisual {
   if (isHtmlFragment(trimmed)) {
     return { kind: 'simulation', sourceKind: 'html', mime: 'text/html', ext: 'html', runnable: true };
   }
-  if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && looksLikeJson(trimmed)) {
+  // A JSON-ish object/array with quoted keys is still JSON when it has a small
+  // copy mistake (trailing comma, smart quotes): route it to the tolerant JSON
+  // cleaner instead of misclassifying it as CSS.
+  if ((trimmed.startsWith('{') || trimmed.startsWith('['))
+    && (looksLikeJson(trimmed) || /"[^"\n]+"\s*:/.test(trimmed))) {
     return { kind: 'diagram', sourceKind: 'json', mime: 'text/html', ext: 'html', runnable: true, language: 'json' };
   }
   if (looksLikeCss(trimmed)) {

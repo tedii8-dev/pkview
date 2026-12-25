@@ -411,7 +411,10 @@ export const saveNoteDirect = async (userId: string, note: Note): Promise<Note> 
   const data: Note = { ...note, title: (note.title || 'Untitled Note').slice(0, 300), updatedAt: targetVersion, isLocalOnly: false, isImported: false };
   stageWrite(userId, 'notes', data);
   saveGuestNotes([data, ...current.filter(n => n.id !== note.id)], userId);
-  return withTimeout(commitStaged(userId, 'notes', data) as Promise<Note>, 15000, 'saveNoteDirect');
+  // Large notes (images + code + Markdown) can take longer than 15 s on slow
+  // mobile uplinks; the local mirror + outbox are already committed, so a longer
+  // cloud wait simply avoids a false timeout warning while upload continues.
+  return withTimeout(commitStaged(userId, 'notes', data) as Promise<Note>, 30000, 'saveNoteDirect');
 };
 
 export const saveFolderDirect = async (userId: string, folder: Folder): Promise<Folder> => {
