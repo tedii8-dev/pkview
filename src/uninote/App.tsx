@@ -11,7 +11,7 @@ import { getCloudWarning, subscribeCloudStatus, setCloudWarning } from './lib/cl
 import { readLocalValue } from './lib/localPersistence';
 import { useMediaRevision } from './hooks/useMediaRevision';
 import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPendingWrites, hasPendingLocalWrites } from './lib/localPersistence';
-import { parseContentIntoSegments, isMediaLine, replaceSegmentText, deleteSegment, updateMediaMarker, insertAtSelection } from './lib/sectionContent';
+import { parseContentIntoSegments, isMediaLine, replaceSegmentText, deleteSegment, updateMediaMarker, insertAtSelection, stepMediaSize } from './lib/sectionContent';
 export { parseContentIntoSegments } from './lib/sectionContent';
 export type { ContentSegment } from './lib/sectionContent';
 import { THEMES, normalizeTheme, type ThemeId } from './lib/themes';
@@ -42,7 +42,7 @@ import {
   Cloud, CloudOff, Undo, Redo, CloudUpload, Highlighter, Underline,
   Youtube, Play, CheckCircle2, AlertCircle, Search, ChevronUp, ChevronDown, SlidersHorizontal,
   Sparkles, BookOpen, List, Hash, Copy, FileDown, RotateCcw, Share2, Palette, Clock,
-  Layers, Pencil, MonitorPlay, Package, Code, HardDrive
+  Layers, Pencil, MonitorPlay, Package, Code, HardDrive, ZoomIn, ZoomOut
 } from 'lucide-react';
 import { cn } from './lib/utils';
 import { getAvatarUrl } from './lib/userIdentity';
@@ -1778,7 +1778,25 @@ export default function App() {
               </button>
 
               {/* Right: Working Import button + User menu button */}
-              <div className="flex items-center gap-2 sm:gap-3">
+              <div className="flex items-center justify-end flex-wrap gap-2 sm:gap-3">
+                {/* Keep the local-folder entry point visible in the main UI.
+                    The drawer retains its own copy while open, so there is
+                    never a hidden or duplicate picker trigger. */}
+                {!isUserDrawerOpen && (
+                  <button
+                    type="button"
+                    data-testid="switch-to-local"
+                    onClick={handleSwitchToLocal}
+                    disabled={isSwitchingFolder}
+                    aria-label={folderVault ? `Local folder: ${folderVault.name}` : 'Switch to local folder'}
+                    title={folderVault ? `Local folder: ${folderVault.name}` : 'Choose a device folder for local storage'}
+                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-text font-medium text-xs transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    <HardDrive className="w-3.5 h-3.5 text-accent" />
+                    <span>{isSwitchingFolder ? 'Choose…' : folderVault ? 'Local folder' : 'Switch to Local'}</span>
+                  </button>
+                )}
+
                 {/* Working Import Button */}
                 <label
                   className="flex items-center gap-2 px-3 sm:px-3.5 py-2 rounded-xl bg-accent text-on-accent font-bold text-xs sm:text-sm hover:bg-accent/90 active:scale-95 transition-all shadow-md shadow-accent/15 cursor-pointer shrink-0"
@@ -4120,6 +4138,18 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     }
   };
 
+  const changeVisualZoom = (direction: -1 | 1) => {
+    if (!activeMediaOverlay || activeMediaOverlay.mediaType !== 'visual') return;
+    const nextSize = stepMediaSize(activeMediaOverlay.size, direction);
+    if (nextSize === activeMediaOverlay.size) return;
+    handleUpdateMediaLayout(
+      activeMediaOverlay.identifier,
+      activeMediaOverlay.align,
+      nextSize,
+      activeMediaOverlay.index,
+    );
+  };
+
   // Deep Linking & Exact Section State in URL
   useEffect(() => {
     if (!note?.id) return;
@@ -5064,6 +5094,40 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                   </button>
                 </div>
               </div>
+
+              {activeMediaOverlay.mediaType === 'visual' && (
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/[0.04] border border-white/10 p-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-text/50">Zoom diagram</p>
+                    <p className="text-[10px] text-text/40 mt-0.5">Changes the saved display size</p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      aria-label="Zoom out diagram"
+                      title="Zoom out diagram"
+                      disabled={activeMediaOverlay.size === 'small'}
+                      onClick={() => changeVisualZoom(-1)}
+                      className="min-w-[40px] min-h-[40px] px-2 rounded-xl bg-white/5 border border-white/10 text-text/70 hover:bg-white/10 disabled:opacity-30 flex items-center justify-center gap-1 text-xs"
+                    >
+                      <ZoomOut className="w-4 h-4" /><span className="hidden sm:inline">Out</span>
+                    </button>
+                    <span className="w-12 text-center text-xs font-mono text-text" aria-live="polite">
+                      {activeMediaOverlay.size === 'small' ? '35' : activeMediaOverlay.size === 'medium' ? '65' : activeMediaOverlay.size === 'large' ? '85' : '100'}%
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Zoom in diagram"
+                      title="Zoom in diagram"
+                      disabled={activeMediaOverlay.size === 'full'}
+                      onClick={() => changeVisualZoom(1)}
+                      className="min-w-[40px] min-h-[40px] px-2 rounded-xl bg-white/5 border border-white/10 text-text/70 hover:bg-white/10 disabled:opacity-30 flex items-center justify-center gap-1 text-xs"
+                    >
+                      <ZoomIn className="w-4 h-4" /><span className="hidden sm:inline">In</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Size Selector */}
               <div>

@@ -34,6 +34,9 @@ describe('UI smoke guards', () => {
   it('editor toolbar and hero still ship the required SDK/VS controls (regression guard)', () => {
     const app = readFileSync(resolve(__dirname, '../src/uninote/App.tsx'), 'utf8');
     expect(app).toContain('title="Insert Visual (Code Simulation or Diagram)"');
+    expect(app).toContain('data-testid="switch-to-local"');
+    expect(app).toContain('aria-label="Zoom in diagram"');
+    expect(app).toContain('aria-label="Zoom out diagram"');
     expect(app).toContain('<Code size={20} strokeWidth={2.75} />');
     expect(app).toContain('title="Insert Image (Upload or Web Link)"');
     expect(app).toContain('title="Insert YouTube Video"');

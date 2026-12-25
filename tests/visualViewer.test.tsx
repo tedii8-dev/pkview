@@ -54,6 +54,21 @@ describe('VisualViewer image layout', () => {
     expect(stage?.classList.contains('justify-center')).toBe(true);
   });
 
+  it('zooms and restores a diagram with the toolbar buttons', async () => {
+    render(<VisualViewer visualId={id} onClose={() => undefined} />);
+    await screen.findByAltText('Percentage SVG');
+    const stage = screen.getByTestId('visual-gesture-stage');
+    const transformed = stage.querySelector('[style*="transform"]');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    await waitFor(() => expect(screen.getByText('125%')).toBeTruthy());
+    expect(transformed?.getAttribute('style')).toContain('scale(1.25)');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom out' }));
+    await waitFor(() => expect(screen.getByText('100%')).toBeTruthy());
+    expect(transformed?.getAttribute('style')).toContain('scale(1)');
+  });
+
   it('captures pointers on the stage and supports two-finger zoom', async () => {
     render(<VisualViewer visualId={id} onClose={() => undefined} />);
     await screen.findByAltText('Percentage SVG');

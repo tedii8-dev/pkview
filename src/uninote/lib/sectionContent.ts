@@ -293,6 +293,16 @@ export function deleteSegment(content: string, index: number): string {
   const end = segment.end ?? 0;
   return content.slice(0, start) + content.slice(end);
 }
+export function stepMediaSize(
+  size: 'small' | 'medium' | 'large' | 'full',
+  direction: -1 | 1,
+): 'small' | 'medium' | 'large' | 'full' {
+  const sizes = ['small', 'medium', 'large', 'full'] as const;
+  const currentIndex = Math.max(0, sizes.indexOf(size));
+  const nextIndex = Math.max(0, Math.min(sizes.length - 1, currentIndex + direction));
+  return sizes[nextIndex];
+}
+
 export function updateMediaMarker(line: string, align: 'left' | 'center' | 'right', size: 'small' | 'medium' | 'large' | 'full'): string {
   let cleaned = line
     .replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '')
