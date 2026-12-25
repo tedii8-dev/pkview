@@ -1478,7 +1478,7 @@ export default function App() {
         // Legacy backups could store HTML or malformed SVG with image/svg+xml;
         // repair BEFORE content-addressing so cloud hash checks stay valid on
         // every device, then remap the note marker to the repaired ID.
-        const repaired = await repairVisualBlob(safeBlob, safeMime).catch(() => null);
+        const repaired = await repairVisualBlob(safeBlob, safeMime, safeSource).catch(() => null);
         if (repaired) {
           safeBlob = repaired.blob; safeMime = repaired.mime;
           safeKind = repaired.kind; safeSource = repaired.sourceKind;

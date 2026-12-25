@@ -317,19 +317,27 @@ export async function bundleVisualFolder(
     html = html.replace(full, `${open}${await inlineModuleImports(body, new Set())}${close}`);
   }
 
-  // In-memory asset map + fetch() shim so JS doing fetch('./data.json') works.
+  // Store each payload once and reconstruct path aliases at runtime. Repeating
+  // a data URL for every nested-folder alias can otherwise double or triple
+  // the visual's stored size without adding any functionality.
+  const assetValue = (asset: Asset) => ({ mime: asset.mime, ...(asset.text !== undefined ? { text: asset.text } : {}), dataUrl: asset.dataUrl });
   const assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }> = {};
+  const assetAliases: Record<string, string> = {};
+  for (const [key, asset] of assets) if (key === asset.lower) assetMap[key] = assetValue(asset);
   for (const [key, asset] of assets) {
-    assetMap[key] = { mime: asset.mime, ...(asset.text !== undefined ? { text: asset.text } : {}), dataUrl: asset.dataUrl };
+    if (key === asset.lower || assetMap[key] || !assetMap[asset.lower]) continue;
+    assetAliases[key] = asset.lower;
   }
   for (const [base, candidates] of byBasename) {
-    if (assetMap[base]) continue;
+    if (assetMap[base] || assetAliases[base]) continue;
     const asset = [...candidates].sort((a, b) =>
       a.lower.split('/').length - b.lower.split('/').length || a.lower.localeCompare(b.lower))[0];
-    assetMap[base] = { mime: asset.mime, ...(asset.text !== undefined ? { text: asset.text } : {}), dataUrl: asset.dataUrl };
+    if (assetMap[asset.lower]) assetAliases[base] = asset.lower;
   }
   const prelude = `<script>(function(){try{
-var A=${JSON.stringify(assetMap).replace(/<\/script/gi, '<\\/script')};
+var A=${escapeScriptClose(JSON.stringify(assetMap))};
+var aliases=${escapeScriptClose(JSON.stringify(assetAliases))};
+for(var alias in aliases){var target=A[aliases[alias]];if(target)A[alias]=target;}
 window.__PK_VISUAL_ASSETS__=A;
 var origFetch=window.fetch&&window.fetch.bind(window);
 function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').toLowerCase();var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}

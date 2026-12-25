@@ -151,7 +151,9 @@ describe('B — JS / CSS / JSON / prose edge cases (16–25)', () => {
     const p = await prepareVisualBlob({ text: 'const s = "</scr' + 'ipt><script>alert(1)</scr' + 'ipt>";' });
     const doc = await p.blob.text();
     expect(doc).toContain('<\\/script');
-    expect((doc.match(/<\/script>/g) || []).length).toBe(3);
+    // Setup, user chunk, bridge, and document-writer runtime are the four
+    // legitimate closing tags; the user string remains escaped.
+    expect((doc.match(/<\/script>/g) || []).length).toBe(4);
   });
 
   it('18 CSS breakout </style> is escaped', async () => {
@@ -352,6 +354,22 @@ describe('E — Phase A2 multi-file folder bundling (41–48)', () => {
       { path: 'img/a.png', blob: png },
     ]);
     expect(await p.blob.text()).toContain('src="data:image/png;base64,');
+  });
+
+  it('43b nested asset aliases share one serialized payload', async () => {
+    const png = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' });
+    const p = await bundleVisualFolder([
+      { path: 'index.html', blob: blobOf('<html><body><img src="img/a.png"><script>fetch("./data.json")</script></body></html>') },
+      { path: 'nested/img/a.png', blob: png },
+      { path: 'nested/data.json', blob: blobOf('{"x":1}') },
+    ]);
+    const doc = await p.blob.text();
+    const serialized = doc.match(/var A=(.*?);\nvar aliases=/)?.[1] || '';
+    expect(serialized).toBeTruthy();
+    expect(serialized.match(/data:image\/png/g)).toHaveLength(1);
+    expect(doc).toContain('var aliases=');
+    expect(doc).toContain('nested/img/a.png');
+    expect(doc).toContain('img/a.png');
   });
 
   it('44 relative fetch("./data.json") works via asset map + fetch shim', async () => {

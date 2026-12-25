@@ -263,11 +263,10 @@ export async function registerPreparedVisual(prepared: PreparedVisual, filename?
 }
 
 /**
- * Store a cloud-hydrated visual under its content-addressed ID even when its
- * bytes were repaired in memory for browser decoding. Callers MUST verify the
- * original cloud bytes matched the ID digest first. Recomputing the ID from
- * repaired bytes here would store the record under a different key, leaving
- * the note's original reference permanently unresolved.
+ * Store the original cloud-hydrated bytes under their content-addressed ID.
+ * Callers MUST verify those bytes matched the ID digest first. Browser repairs
+ * are deliberately served from memory instead of being saved under this key:
+ * changing the bytes would break hash verification on the next device.
  */
 export async function registerLocalVisualAs(
   id: string,
@@ -332,10 +331,10 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
           const source: CloudVisualBlob = isBlob
             ? { blob: cloud }
             : cloud;
-          let mime = source.mime || source.blob.type || 'text/html';
-          let kind = source.kind || 'diagram';
-          let sourceKind = source.sourceKind || 'html';
-          let blob = source.blob;
+          const mime = source.mime || source.blob.type || 'text/html';
+          const kind = source.kind || 'diagram';
+          const sourceKind = source.sourceKind || 'html';
+          const blob = source.blob;
           const title = source.title || 'Visual';
           // Content-addressed IDs must match the original cloud bytes; allow
           // only an extension/MIME repair of the exact same content digest.
@@ -343,14 +342,9 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
             console.warn('Cloud visual hash mismatch for', key);
             return null;
           }
-          // Repair legacy/hand-edited SVG records that browsers refuse to
-          // decode, then store under the ORIGINAL ID so the note's reference
-          // resolves instead of pointing to an orphaned new hash.
-          const repaired = await repairVisualBlob(blob, mime);
-          if (repaired) {
-            blob = repaired.blob; mime = repaired.mime;
-            kind = repaired.kind; sourceKind = repaired.sourceKind;
-          }
+          // Keep the exact cloud bytes under their content-addressed ID. A
+          // repaired representation is for serving only; persisting different
+          // bytes under the old hash would make the next device reject them.
           await registerLocalVisualAs(key, blob, {
             kind, mime, sourceKind, title, filename: source.filename,
           });
@@ -364,7 +358,7 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
     // Repair a stored SVG that is not valid standalone XML (e.g. from an older
     // backup). Keep the original bytes in IndexedDB so content-addressed cloud
     // uploads/hydration keep matching the ID; serve the repaired blob in memory.
-    const repaired = await repairVisualBlob(record.blob, record.mime);
+    const repaired = await repairVisualBlob(record.blob, record.mime, record.sourceKind);
     if (repaired) {
       record = {
         ...record, blob: repaired.blob, mime: repaired.mime,
@@ -380,6 +374,12 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
       url: URL.createObjectURL(record.blob),
       kind: record.kind, mime: record.mime, sourceKind: record.sourceKind, title: record.title,
     };
+    // Cloud registration may have minted a URL for the untouched source bytes
+    // before this repair pass. It was never rendered, so revoke it when the
+    // repaired representation replaces it rather than leaking an object URL.
+    if (existing && existing.url !== meta.url) {
+      try { URL.revokeObjectURL(existing.url); } catch { /* noop */ }
+    }
     cacheResolved(key, meta, record.blob);
     notify();
     return meta;
@@ -389,9 +389,9 @@ async function loadVisual(id: string): Promise<VisualMeta | null> {
 
 /**
  * Self-heal a stored visual whose <img> failed to decode (for example a legacy
- * SVG with a wrong `xmlns` such as `http://w3.org`). Repairs the bytes, stores
- * them under the SAME content-addressed ID, mints a fresh URL and notifies the
- * UI so already-rendered wrappers recover without re-inserting the visual.
+ * SVG with a wrong `xmlns` such as `http://w3.org`). Keep the original bytes in
+ * IndexedDB, serve a repaired in-memory representation, mint a fresh URL and
+ * notify the UI so already-rendered wrappers recover without changing the ID.
  */
 export async function repairVisualAsset(id: string): Promise<{ url: string; html: boolean } | null> {
   const key = String(id || '').toLowerCase();
@@ -402,16 +402,14 @@ export async function repairVisualAsset(id: string): Promise<{ url: string; html
     record = await getLocalVisualRecord(key);
   }
   if (!record) return null;
-  const repaired = await repairVisualBlob(record.blob, record.mime).catch(() => null);
+  const repaired = await repairVisualBlob(record.blob, record.mime, record.sourceKind).catch(() => null);
   const isHtml = repaired ? repaired.mime === 'text/html' : record.mime === 'text/html';
   if (!repaired || repaired.blob === record.blob && repaired.mime === record.mime) {
     const existing = resolved.get(key);
     return existing ? { url: existing.url, html: isHtml } : null;
   }
-  await registerLocalVisualAs(key, repaired.blob, {
-    kind: repaired.kind, mime: repaired.mime, sourceKind: repaired.sourceKind,
-    title: record.title, filename: record.filename, sourceText: record.sourceText,
-  });
+  // Do not write repaired bytes under the original content hash. The original
+  // record remains available for backups and for a later cloud upload.
   const previous = resolved.get(key);
   const meta: VisualMeta = {
     url: URL.createObjectURL(repaired.blob),

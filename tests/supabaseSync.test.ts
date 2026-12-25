@@ -5,6 +5,7 @@ type Row = Record<string, any>;
 const tables: Record<string, Row[]> = { folders: [], notes: [], media: [] };
 const storage = new Map<string, Blob>();
 let session: any = null;
+let failReads = false;
 const authListeners = new Set<(event: string, s: any) => void>();
 
 class Builder {
@@ -24,6 +25,7 @@ class Builder {
     return tables[this.table].filter(row => this.filters.every(([k, v]) => row[k] === v));
   }
   async execute(): Promise<{ data: any; error: any }> {
+    if (this.op === 'select' && failReads) return { data: null, error: { message: 'offline test' } };
     if (this.op === 'select') {
       const rows = this.matched();
       return { data: this.singleMode === 'array' ? rows : rows[0] ?? null, error: null };
@@ -102,6 +104,7 @@ import { registerLocalBlob } from '../src/uninote/utils/mediaStore';
 import { renderContent } from '../src/uninote/lib/renderContent';
 import { createVaultBackup, planVaultImport } from '../src/uninote/lib/vaultBackup';
 import { buildVisualMarker, prepareVisualBlob } from '../src/uninote/lib/visualMarker';
+import { writeLocalValue } from '../src/uninote/lib/localPersistence';
 
 const uid = 'user-1';
 const clearState = () => {
@@ -111,6 +114,7 @@ const clearState = () => {
 describe('Supabase backend (Phase 1 + 2)', () => {
   beforeEach(() => {
     clearState();
+    failReads = false;
     localStorage.clear();
     session = { user: { id: uid, email: 'study@example.com', user_metadata: { full_name: 'Study User' } }, access_token: 'fake' };
     // Trigger the observer so module-level currentUser is populated.
@@ -223,6 +227,22 @@ describe('Supabase backend (Phase 1 + 2)', () => {
     expect(cloud?.sourceKind).toBe('svg');
     expect(cloud?.title).toBe('Circle');
     expect(typeof setCloudVisualFetcher).toBe('function');
+  });
+
+  it('keeps pending notes visible when cloud reads are offline', async () => {
+    const note = await sync.createNote(uid, 'general', 'Offline source', [{ id: 's1', title: 'S', content: 'x' }]);
+    const pending = { ...note, title: 'Recovered offline', updatedAt: Date.now() + 1000 };
+    writeLocalValue(`uninote_notes_${uid}`, '[]');
+    writeLocalValue(`uninote_outbox_${uid}`, JSON.stringify([{ kind: 'notes', data: pending }]));
+    failReads = true;
+    try {
+      const recovered = await sync.getAllNotes(uid);
+      expect(recovered.find(item => item.id === note.id)).toMatchObject({ title: 'Recovered offline' });
+    } finally {
+      failReads = false;
+      writeLocalValue(`uninote_outbox_${uid}`, '[]');
+      writeLocalValue(`uninote_notes_${uid}`, '[]');
+    }
   });
 });
 

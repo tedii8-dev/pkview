@@ -125,9 +125,14 @@ function wrapperForModule(runtime: ProjectRuntime, specifier: string): string {
   return source;
 }
 
-function makeAssetPrelude(assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }>): string {
+function makeAssetPrelude(
+  assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }>,
+  assetAliases: Record<string, string> = {},
+): string {
   return `<script>(function(){try{
 var A=${escapeScriptClose(JSON.stringify(assetMap))};
+var aliases=${escapeScriptClose(JSON.stringify(assetAliases))};
+for(var alias in aliases){var target=A[aliases[alias]];if(target)A[alias]=target;}
 window.__PK_VISUAL_ASSETS__=A;
 var originalFetch=window.fetch&&window.fetch.bind(window);
 function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').toLowerCase();var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
@@ -367,6 +372,8 @@ async function compileProject(
   });
 
   const assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }> = {};
+  const assetAliases: Record<string, string> = {};
+  const assetValues = new Map<string, { mime: string; text?: string; dataUrl?: string }>();
   const assetExtensions = new Set(['json', 'csv', 'txt', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'svg', 'woff', 'woff2', 'ttf', 'otf', 'mp3', 'wav', 'ogg', 'mp4', 'webm', 'wasm']);
   for (const file of files) {
     const ext = extensionOf(file.path);
@@ -377,14 +384,20 @@ async function compileProject(
     const value: { mime: string; text?: string; dataUrl?: string } = { mime: mimeFor(file.path, file.blob) };
     if (TEXT_EXTENSIONS.has(ext)) value.text = textCache.get(file.path) || await blobText(file.blob);
     else value.dataUrl = dataCache.get(file.path) || await toDataUrl(file.blob, value.mime);
-    assetMap[file.path.toLowerCase()] = value;
-    const parts = file.path.toLowerCase().split('/');
+    const key = file.path.toLowerCase();
+    assetValues.set(key, value);
+    assetMap[key] = value;
+  }
+  // Aliases are references, not copies of the payload. This keeps nested ZIP
+  // layouts compact while retaining every key exposed to fetch/shim consumers.
+  for (const key of assetValues.keys()) {
+    const parts = key.split('/');
     for (let i = 1; i < parts.length; i++) {
       const alias = parts.slice(i).join('/');
-      if (!assetMap[alias]) assetMap[alias] = value;
+      if (!assetMap[alias] && !assetAliases[alias]) assetAliases[alias] = key;
     }
   }
-  const prelude = makeAssetPrelude(assetMap);
+  const prelude = makeAssetPrelude(assetMap, assetAliases);
   const headClose = output.toLowerCase().indexOf('</head>');
   const headAdditions = `${styleTags.join('\n')}${needsTailwind ? `<script>${escapeScriptClose(runtime.tailwindCode)}</script>` : ''}${prelude}`;
   if (headClose >= 0) output = output.slice(0, headClose) + headAdditions + output.slice(headClose);

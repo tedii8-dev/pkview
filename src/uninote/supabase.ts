@@ -303,6 +303,23 @@ const stageWrite = accountSync.stage;
 const commitStaged = accountSync.commit;
 const mergeWithOutbox = accountSync.merge;
 
+/** Read the local account snapshot even when the cloud is offline. Pending
+ * writes are part of that snapshot; returning only the cache can hide them. */
+function localWithOutbox(uid: string, kind: 'notes'): Note[];
+function localWithOutbox(uid: string, kind: 'folders'): Folder[];
+function localWithOutbox(uid: string, kind: Kind): Item[] {
+  const local: Item[] = kind === 'notes' ? loadGuestNotes(uid) : loadGuestFolders(uid);
+  try {
+    const merged = mergeWithOutbox(uid, kind, local, []);
+    if (kind === 'notes') saveGuestNotes(merged as Note[], uid);
+    else saveGuestFolders(merged as Folder[], uid);
+    return merged;
+  } catch {
+    // A malformed outbox must not make the local notes unreadable.
+    return local;
+  }
+}
+
 /** Promote both image and visual ID references without rewriting note content. */
 export async function promoteVaultContent(content: string, upload: (id: string) => Promise<string>): Promise<string> {
   const ids = [...new Set([...getMediaReferences(content), ...getVisualReferences(content)])];
@@ -326,8 +343,8 @@ export const getAllFolders = (userId: string): Promise<Folder[]> => dedupeRead(`
     // Only the active account may read its local cache. Never leak a previous
     // user's cached folders after sign-out or an account switch.
     if (currentUser?.uid !== userId) return [];
-    setCloudWarning('Could not refresh cloud folders. Showing the local account cache; Retry cloud sync when connected.');
-    return loadGuestFolders(userId);
+    setCloudWarning('Could not refresh cloud folders. Showing the local account cache and pending changes; Retry cloud sync when connected.');
+    return localWithOutbox(userId, 'folders');
   }
 });
 
@@ -388,18 +405,15 @@ export const getAllNotes = (userId: string): Promise<Note[]> => dedupeRead(`note
     // Only the active account may read its local cache. Never leak a previous
     // user's cached notes after sign-out or an account switch.
     if (currentUser?.uid !== userId) return [];
-    setCloudWarning('Could not refresh cloud notes. Showing the local account cache; Retry cloud sync when connected.');
-    return loadGuestNotes(userId);
+    setCloudWarning('Could not refresh cloud notes. Showing the local account cache and pending changes; Retry cloud sync when connected.');
+    return localWithOutbox(userId, 'notes');
   }
 });
 
-export const getNotes = async (userId: string, folderId: string): Promise<Note[]> => {
-  const { data: rows, error } = await getSupabase().from('notes')
-    .select('*').eq('user_id', userId).eq('folder_id', folderId);
-  check(error, 'Load folder notes');
-  return (rows || []).map(row => noteFromRow(row as NoteRow))
+export const getNotes = async (userId: string, folderId: string): Promise<Note[]> =>
+  (await getAllNotes(userId))
+    .filter(note => note.folderId === folderId)
     .sort((a, b) => getTimestampMs(a.createdAt) - getTimestampMs(b.createdAt));
-};
 
 export const createNote = async (userId: string, folderId: string, title: string, sections?: NoteSection[]): Promise<Note> =>
   saveNoteDirect(userId, { id: `note_${crypto.randomUUID()}`, folderId: folderId || 'general', title, sections: sections?.length ? sections : [{ id: 's1', title: 'Introduction', content: '' }], createdAt: Date.now() });
@@ -491,10 +505,10 @@ function subscribeTable(
 }
 
 export const subscribeFolders = (userId: string, callback: (folders: Folder[]) => void): (() => void) =>
-  subscribeTable(userId, 'folders', async () => { await getAllFolders(userId); }, () => callback(loadGuestFolders(userId)));
+  subscribeTable(userId, 'folders', async () => { await getAllFolders(userId); }, () => callback(localWithOutbox(userId, 'folders')));
 
 export const subscribeNotes = (userId: string, callback: (notes: Note[]) => void): (() => void) =>
-  subscribeTable(userId, 'notes', async () => { await getAllNotes(userId); }, () => callback(loadGuestNotes(userId)));
+  subscribeTable(userId, 'notes', async () => { await getAllNotes(userId); }, () => callback(localWithOutbox(userId, 'notes')));
 
 /* ------------------- Private Storage + media index ------------------- */
 

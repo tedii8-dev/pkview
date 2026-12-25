@@ -77,9 +77,10 @@ describe('code variety: detection', () => {
     const prepared = await prepareVisualBlob({ text: src });
     const doc = await prepared.blob.text();
     expect(doc).toContain('<\\/script>');
-    // Exactly the harness's own three closing tags (setup, user chunk, bridge):
-    // the in-string closer was escaped, so nothing broke out of the script block.
-    expect((doc.match(/<\/script>/g) || []).length).toBe(3);
+    // The harness has four closing tags: setup, user chunk, bridge, and the
+    // document-writer runtime. The in-string closer remains escaped, so it
+    // cannot break out of the user script block.
+    expect((doc.match(/<\/script>/g) || []).length).toBe(4);
   });
   it('08 JS with localStorage use → in-memory shim present in harness', async () => {
     const prepared = await prepareVisualBlob({ text: "localStorage.setItem('k','v'); console.log(localStorage.getItem('k'));" });

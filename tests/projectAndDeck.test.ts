@@ -37,6 +37,20 @@ describe('browser project bundling', () => {
     expect(html).not.toContain('must not execute');
   });
 
+  it('deduplicates nested project asset aliases without dropping them', async () => {
+    const prepared = await bundleVisualFolder([
+      ...projectFiles('nested/'),
+      { path: 'nested/src/img/a.png', blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' }) },
+    ], undefined, { runtime });
+    const html = await prepared.blob.text();
+    const serialized = html.match(/var A=(.*?);\nvar aliases=/)?.[1] || '';
+    expect(serialized).toBeTruthy();
+    expect(serialized.match(/data:image\/png/g)).toHaveLength(1);
+    expect(html).toContain('var aliases=');
+    expect(html).toContain('src/img/a.png');
+    expect(html).toContain('img/a.png');
+  });
+
   it('fails explicitly for a package outside the offline runtime', async () => {
     await expect(bundleVisualFolder([
       { path: 'index.html', blob: blob('<html><body><script type="module" src="./main.js"></script></body></html>', 'text/html') },

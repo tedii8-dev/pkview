@@ -259,6 +259,7 @@ async function readBlobText(blob: Blob): Promise<string> {
 export async function repairVisualBlob(
   blob: Blob,
   mime: string,
+  originalSourceKind?: VisualSourceKind,
 ): Promise<{ blob: Blob; mime: string; kind: VisualKind; sourceKind: VisualSourceKind; ext: string; diagnostics?: ScriptDiagnostic[] } | null> {
   // Legacy HTML simulations saved before chat-artifact cleanup may carry
   // "Use code with caution." or mangled template literals. Repair them on
@@ -267,11 +268,22 @@ export async function repairVisualBlob(
     const source = await readBlobText(blob).catch(() => '');
     if (!source) return null;
     const hygiene = cleanVisualSource(source);
-    if (hygiene.text === source) return null;
+    // Ordinary HTML keeps its existing hydration behavior. A JavaScript
+    // harness, however, must receive missing bridge/runtime pieces even when
+    // its source hygiene is unchanged so already-saved visuals self-heal.
+    const needsHarnessInstall = isJavaScriptHarness(hygiene.text)
+      && (!hygiene.text.includes('__pkVisualBridge') || !hygiene.text.includes('__pkSafeDocumentWriter'));
+    if (hygiene.text === source && !needsHarnessInstall) return null;
+    const withRuntime = injectVisualBridge(hygiene.text);
+    if (withRuntime === source) return null;
     return {
-      blob: new Blob([injectVisualBridge(hygiene.text)], { type: 'text/html' }),
-      mime: 'text/html', kind: 'simulation', sourceKind: 'html', ext: 'html',
-      diagnostics: hygiene.diagnostics,
+      blob: new Blob([withRuntime], { type: 'text/html' }),
+      mime: 'text/html', kind: 'simulation',
+      // The stored document is HTML, but the viewer's Source tab and cloud
+      // metadata must still identify the original JS/CSS/JSON program.
+      sourceKind: originalSourceKind && originalSourceKind !== 'svg' && originalSourceKind !== 'image'
+        ? originalSourceKind : 'html',
+      ext: 'html', diagnostics: hygiene.diagnostics,
     };
   }
   if (mime !== 'image/svg+xml') return null;
@@ -418,21 +430,56 @@ window.addEventListener('dblclick',function(){parent.postMessage({__pkVisualBrid
 // author styles override this because it is injected first in <head>.
 const FALLBACK_BG_STYLE = '<style>html,body{background:#0c0c0e;color:#e8eaed}</style>';
 
+/**
+ * Keep document.write/document.open from producing an off-screen or empty
+ * visual. Native document.write appends after a full-height canvas (or opens
+ * and clears the document), which looks blank even though the HTML exists.
+ * Buffer head-time writes, then put body-time output in a visible, scrollable
+ * region ahead of the harness. This is intentionally a runtime primitive, not
+ * a repair for any particular diagram or JavaScript snippet.
+ *
+ * The patch is separate from BRIDGE_SCRIPT so upgrading an old saved visual
+ * does not install a second set of wheel/double-click listeners.
+ */
+const VISUAL_RUNTIME_PATCH = `<script>(function(){try{
+window.__pkSafeDocumentWriter=1;
+var pending=[];var output=null;
+function replaceMethod(name,fn){try{Object.defineProperty(document,name,{configurable:true,writable:true,value:fn});}catch(e){try{document[name]=fn;}catch(_){}}}
+function ensureOutput(){if(output&&output.isConnected)return output;output=document.getElementById('__pk_document_output');if(!output){output=document.createElement('div');output.id='__pk_document_output';output.style.cssText='position:relative;z-index:2;max-width:100%;max-height:60vh;max-height:60dvh;overflow:auto;background:#0c0c0e;color:#e8eaed';if(document.body)document.body.insertBefore(output,document.body.firstChild);else if(document.documentElement)document.documentElement.appendChild(output);}return output;}
+function runWrittenScripts(out){var scripts=out.getElementsByTagName('script');for(var i=0;i<scripts.length;i++){var old=scripts[i];if(old.__pkWritten)continue;old.__pkWritten=true;var fresh=document.createElement('script');for(var j=0;j<old.attributes.length;j++){var attr=old.attributes[j];fresh.setAttribute(attr.name,attr.value);}fresh.text=old.text;fresh.__pkWritten=true;if(old.parentNode)old.parentNode.replaceChild(fresh,old);}}
+function writeText(){var text=Array.prototype.join.call(arguments,'');if(!document.body){pending.push(text);return;}var out=ensureOutput();if(out){out.insertAdjacentHTML('beforeend',text);runWrittenScripts(out);}}
+function openDocument(){pending=[];if(output)output.innerHTML='';return document;}
+replaceMethod('write',writeText);replaceMethod('writeln',function(){writeText(Array.prototype.join.call(arguments,'')+'\\n');});replaceMethod('open',openDocument);
+document.addEventListener('DOMContentLoaded',function(){var queued=pending;pending=[];queued.forEach(function(text){writeText(text);});},{once:true});
+}catch(e){}})();<\/script>`;
+
+function isJavaScriptHarness(html: string): boolean {
+  // New harnesses carry an explicit marker. The structural fallback upgrades
+  // harnesses saved before that marker existed, without opting arbitrary HTML
+  // documents into different document.write semantics.
+  return /<body\b[^>]*data-pk-visual-harness=["']js["']/i.test(html)
+    || (/<canvas\b[^>]*id=["']stage-canvas["']/i.test(html)
+      && /window\.__pkCanvas\s*=/.test(html));
+}
+
 export function injectVisualBridge(html: string): string {
-  if (html.includes('__pkVisualBridge')) return html;
+  const needsBridge = !html.includes('__pkVisualBridge');
+  const needsRuntimePatch = isJavaScriptHarness(html) && !html.includes('__pkSafeDocumentWriter');
+  if (!needsBridge && !needsRuntimePatch) return html;
+  const injections = FALLBACK_BG_STYLE + (needsBridge ? BRIDGE_SCRIPT : '') + (needsRuntimePatch ? VISUAL_RUNTIME_PATCH : '');
   const headOpen = html.match(/<head\b[^>]*>/i);
   if (headOpen && headOpen.index !== undefined) {
     const at = headOpen.index + headOpen[0].length;
-    return html.slice(0, at) + FALLBACK_BG_STYLE + BRIDGE_SCRIPT + html.slice(at);
+    return html.slice(0, at) + injections + html.slice(at);
   }
   const htmlOpen = html.match(/<html\b[^>]*>/i);
   if (htmlOpen && htmlOpen.index !== undefined) {
     // Inject *after* <html> (and thus after any <!doctype>), never before it:
     // a prepended <head></head><!doctype html><html> chain is invalid markup.
     const at = htmlOpen.index + htmlOpen[0].length;
-    return html.slice(0, at) + FALLBACK_BG_STYLE + BRIDGE_SCRIPT + html.slice(at);
+    return html.slice(0, at) + injections + html.slice(at);
   }
-  return `<head>${FALLBACK_BG_STYLE}</head>` + BRIDGE_SCRIPT + html;
+  return `<head>${FALLBACK_BG_STYLE}</head>` + (needsBridge ? BRIDGE_SCRIPT : '') + (needsRuntimePatch ? VISUAL_RUNTIME_PATCH : '') + html;
 }
 
 /** Wrap an HTML fragment (no <html> shell) in a minimal runnable document. */
@@ -457,7 +504,7 @@ export function wrapJsAsHtml(source: string): string {
 canvas{max-width:100%;height:auto}
 #pk-log{margin:0;padding:8px 12px;border-top:1px solid #33343b;font:12px/1.5 ui-monospace,monospace;color:#c9ccd4;white-space:pre-wrap;max-height:30%;overflow:auto}
 #pk-log:empty{display:none}</style></head>
-<body><div id="stage"><canvas id="stage-canvas" width="800" height="450"></canvas><pre id="pk-log"></pre></div>
+<body data-pk-visual-harness="js"><div id="stage"><canvas id="stage-canvas" width="800" height="450"></canvas><pre id="pk-log"></pre></div>
 <script>
 (function(){
   var log=document.getElementById('pk-log');

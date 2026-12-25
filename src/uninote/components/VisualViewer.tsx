@@ -53,7 +53,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     void hydrateVisuals(id).catch(() => undefined).then(() => getLocalVisualRecord(id)).then(async rec => {
       if (cancelled) return;
       if (!rec || rec.blob.size === 0) { setFailed(true); return; }
-      const repaired = await repairVisualBlob(rec.blob, rec.mime).catch(() => null);
+      const repaired = await repairVisualBlob(rec.blob, rec.mime, rec.sourceKind).catch(() => null);
       if (repaired && !cancelled) rec = { ...rec, blob: repaired.blob, mime: repaired.mime, kind: repaired.kind, sourceKind: repaired.sourceKind };
       if (cancelled) return;
       // SVG/code diagrams are parsed as strict XML in <img>. A record that
@@ -272,8 +272,11 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
               {!failed && !record && <p className="h-full flex items-center justify-center text-text/40 text-sm">Loading visual…</p>}
               {record && !showSource && (
                 <div className={cn('absolute inset-0 p-3 sm:p-6', !isSimulation && 'flex items-center justify-center')}>
+                  {/* A definite flex stage is required for SVGs whose root uses
+                      percentage dimensions; a shrink-to-fit wrapper can collapse
+                      to its border. The same stage also preserves raster fit. */}
                   <div
-                    className={cn(isSimulation ? 'w-full h-full max-w-6xl mx-auto' : 'max-w-full max-h-full')}
+                    className={cn(isSimulation ? 'w-full h-full max-w-6xl mx-auto' : 'w-full h-full flex items-center justify-center')}
                     style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`, transformOrigin: 'center center' }}
                   >
                     {isSimulation ? (

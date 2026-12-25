@@ -1,11 +1,15 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { Blob as NodeBlob } from 'node:buffer';
+import fs from 'node:fs';
+import path from 'node:path';
+import { JSDOM, VirtualConsole } from 'jsdom';
 import {
   prepareVisualBlob, normalizeSvgDocument, repairVisualBlob,
-  buildVisualMarker, detectVisualFromText, fencedCodeBlock,
+  buildVisualMarker, detectVisualFromText, fencedCodeBlock, injectVisualBridge, wrapJsAsHtml,
 } from '../src/uninote/lib/visualMarker';
 import {
   registerPreparedVisual, registerLocalVisual, resolveLocalVisual,
-  getLocalVisualMeta, getLocalVisualRecord, hydrateVisuals, computeVisualId,
+  getLocalVisualMeta, getLocalVisualRecord, hydrateVisuals, computeVisualId, setCloudVisualFetcher,
 } from '../src/uninote/lib/visualsStore';
 import { attachVisualStatusHandlers } from '../src/uninote/lib/visualErrorHandlers';
 import { renderContent } from '../src/uninote/lib/renderContent';
@@ -18,6 +22,7 @@ import type { Note, Folder } from '../src/uninote/supabase';
 const svgId = (tag: string, body = '<circle cx="5" cy="5" r="4"/>') =>
   `<svg ${tag} viewBox="0 0 10 10">${body}</svg>`;
 const htmlDoc = (text: string) => `<!doctype html><html><body>${text}</body></html>`;
+const WRITE_DIAGRAM = fs.readFileSync(path.join(__dirname, 'assets/write.js'), 'utf8');
 
 describe('1 — Root causes of "Visual file could not be displayed"', () => {
   it('repairs SVG missing xmlns, bare ampersands and HTML entities into valid XML', async () => {
@@ -105,6 +110,95 @@ describe('1 — Root causes of "Visual file could not be displayed"', () => {
     expect(repaired?.mime).toBe('text/html');
     expect(repaired?.kind).toBe('simulation');
     expect(await repaired!.blob.text()).toContain('__pkVisualBridge');
+  });
+
+  it('keeps the write.js diagram visible and upgrades saved runtimes once', async () => {
+    const prepared = await prepareVisualBlob({ text: WRITE_DIAGRAM });
+    const html = await prepared.blob.text();
+    expect(html).toContain('__pkSafeDocumentWriter');
+    expect(html).toContain("replaceMethod('write'");
+    expect(html).toContain('__pk_document_output');
+    expect(injectVisualBridge(html)).toBe(html);
+
+    const legacy = wrapJsAsHtml('document.write(\'<p>Legacy</p>\');');
+    const repaired = await repairVisualBlob(new Blob([legacy], { type: 'text/html' }), 'text/html', 'js');
+    expect(repaired).not.toBeNull();
+    expect(repaired!.sourceKind).toBe('js');
+    const upgraded = await repaired!.blob.text();
+    expect(upgraded).toContain('__pkSafeDocumentWriter');
+    expect(upgraded).toContain('__pkVisualBridge');
+    expect(await repairVisualBlob(new Blob([upgraded], { type: 'text/html' }), 'text/html')).toBeNull();
+
+    // Ordinary HTML keeps native document.write semantics; only the generated
+    // JavaScript harness needs the visibility shim.
+    const ordinary = htmlDoc('<script>document.write(\'<p>HTML</p>\');</script>');
+    expect(injectVisualBridge(ordinary)).not.toContain('__pkSafeDocumentWriter');
+  });
+
+  it('routes write.js output into the harness output container', async () => {
+    const virtualConsole = new VirtualConsole();
+    const dom = new JSDOM(injectVisualBridge(wrapJsAsHtml(WRITE_DIAGRAM)), {
+      runScripts: 'dangerously',
+      url: 'http://localhost/',
+      virtualConsole,
+      beforeParse(window) {
+        // The fixture writes HTML and does not draw; avoid jsdom's optional
+        // canvas package while allowing the rest of the harness to execute.
+        Object.defineProperty(window.HTMLCanvasElement.prototype, 'getContext', {
+          configurable: true, value: () => ({}),
+        });
+      },
+    });
+    try {
+      await new Promise<void>(resolve => {
+        if (dom.window.document.readyState === 'complete') resolve();
+        else dom.window.addEventListener('load', () => resolve(), { once: true });
+      });
+      const output = dom.window.document.getElementById('__pk_document_output');
+      expect(output?.textContent).toContain('Write diagram');
+      expect(output?.firstElementChild?.tagName).toBe('DIV');
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it('upgrades a cloud-only legacy harness during hydration', async () => {
+    // Use Node's Blob here: jsdom's Blob is not recognized by Node's Response,
+    // which would make the test read "[object Object]" instead of the fixture.
+    const original = new NodeBlob([wrapJsAsHtml('document.write(\'<p>Cloud legacy</p>\');')], { type: 'text/html' }) as unknown as Blob;
+    const id = await computeVisualId(original, 'html');
+    setCloudVisualFetcher(async () => ({
+      blob: original, mime: 'text/html', kind: 'simulation', sourceKind: 'js', title: 'Legacy cloud',
+    }));
+    const createUrl = vi.spyOn(URL, 'createObjectURL');
+    try {
+      await hydrateVisuals(id);
+      const record = await getLocalVisualRecord(id);
+      expect(record).toBeTruthy();
+      expect(record!.sourceKind).toBe('js');
+      // The last URL is the repaired serving representation; the first may be
+      // the untouched source blob used to preserve the content-addressed ID.
+      const served = createUrl.mock.calls.at(-1)?.[0] as Blob;
+      expect(served).toBeTruthy();
+      let servedText = '';
+      if (typeof served.text === 'function') {
+        servedText = await served.text();
+        if (servedText === '[object Object]') servedText = '';
+      }
+      if (!servedText) {
+        servedText = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(reader.error);
+          reader.readAsText(served);
+        });
+      }
+      expect(servedText).toContain('__pkSafeDocumentWriter');
+      expect(resolveLocalVisual(id)).toMatch(/^blob:/);
+    } finally {
+      createUrl.mockRestore();
+      setCloudVisualFetcher(null);
+    }
   });
 
   it('preview emits no empty-src visual <img> before hydration', () => {
