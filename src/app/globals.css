@@ -87,10 +87,27 @@
   --accent-glow: rgba(26, 115, 232, 0.18);
 }
 
-/* Dark x Silver — near-black surfaces, silver accents, white text (default).
+/* Deep Blue ("midnight") — original OG palette, the coded default. Blue
+   #8ab4f8 accents with deep-navy text on them, blue-tinted dark surfaces. */
+:root, [data-theme="midnight"] {
+  color-scheme: dark;
+  --on-accent: #07111b;
+  --bg-main: #131314;
+  --bg-surface: #1e1f20;
+  --bg-hover: #28292a;
+  --text-main: #e3e3e3;
+  --text-muted: #c4c7c5;
+  --text-dim: #9aa0a6;
+  --border-subtle: #3c4043;
+  --accent-blue: #8ab4f8;
+  --accent: #8ab4f8;
+  --accent-glow: rgba(138, 180, 248, 0.28);
+}
+
+/* Dark × Silver — near-black surfaces, silver accents, white text.
    Silver is the accent colour: buttons/highlights use silver with black text
    (--on-accent), borders read as brushed silver on dark. */
-:root, [data-theme="dark"] {
+[data-theme="dark"] {
   color-scheme: dark;
   --on-accent: #0b0b0d;
   --bg-main: #0c0c0e;
@@ -156,6 +173,12 @@ body, .app-container {
   background-image:
     radial-gradient(1300px circle at 50% -120px, rgba(217, 220, 225, 0.06), transparent 70%),
     radial-gradient(850px circle at 85% 15%, rgba(217, 220, 225, 0.025), transparent 60%);
+}
+
+[data-theme="midnight"] body, [data-theme="midnight"] .app-container {
+  background-image:
+    radial-gradient(1300px circle at 50% -120px, rgba(138, 180, 248, 0.10), transparent 70%),
+    radial-gradient(850px circle at 85% 15%, rgba(138, 180, 248, 0.05), transparent 60%);
 }
 
 [data-theme="black"] body, [data-theme="black"] .app-container {
