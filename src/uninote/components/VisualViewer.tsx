@@ -456,7 +456,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                         allowFullScreen
                         onLoad={() => { setFrameState('ready'); postViewMode(); }}
                         onError={() => setFrameState('error')}
-                        className={cn('block w-full h-full min-h-[240px] rounded-2xl border border-white/15 bg-[var(--bg-main)] shadow-2xl pointer-events-auto', viewMode === 'fixed' ? 'touch-auto' : 'touch-none')}
+                        className={cn('block w-full h-full min-h-[240px] rounded-2xl bg-[var(--bg-main)] shadow-2xl pointer-events-auto', viewMode === 'fixed' ? 'touch-auto' : 'touch-none')}
                         style={{ touchAction: viewMode === 'fixed' ? 'auto' : 'none' }}
                       />
                     ) : (

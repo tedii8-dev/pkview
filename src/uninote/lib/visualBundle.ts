@@ -137,7 +137,58 @@ export function looksLikeVisualFolder(files: BundleFile[]): boolean {
     const p = normalizeBundlePath(f.path);
     return Boolean(p && p.includes('/'));
   });
-  return hasDirectory && files.some(f => /\.html?$/i.test(f.path));
+  return hasDirectory && files.some(f => /\.html?$/i.test(f.path)) || hasBrowserProjectEntry(files.map(f => f.path.toLowerCase()));
+}
+
+const BROWSER_ENTRY_CANDIDATES = [
+  'src/main.tsx', 'src/main.jsx', 'src/main.ts', 'src/main.js',
+  'src/index.tsx', 'src/index.jsx', 'src/index.ts', 'src/index.js',
+  'main.tsx', 'main.jsx', 'main.ts', 'main.js',
+  'src/app/page.tsx', 'src/app/page.jsx', 'app/page.tsx', 'app/page.jsx',
+  'src/App.tsx', 'src/App.jsx',
+];
+
+/** A package.json-style project with a known JS entry, even without index.html. */
+function hasBrowserProjectEntry(paths: string[]): boolean {
+  if (!paths.some(path => /(?:^|\/)package\.json$/.test(path))) return false;
+  return BROWSER_ENTRY_CANDIDATES.some(candidate => paths.includes(candidate));
+}
+
+/**
+ * Universal project support: many AI-generated and framework archives ship a
+ * client entry without an index.html (Next.js-style `src/app/page.tsx`, Vite
+ * `src/main.tsx`, …). Refusing them made the simulation feature format-bound;
+ * instead, synthesize the minimal HTML document the project compiler expects.
+ * Uploaded tsconfig/package.json remain inert data — never executed.
+ */
+function synthesizeHtmlEntry(files: BundleFile[]): BundleFile | null {
+  const paths = new Set(files.map(file => file.path.toLowerCase()));
+  const entry = BROWSER_ENTRY_CANDIDATES.find(candidate => paths.has(candidate));
+  if (!entry) return null;
+  // Framework shells keep their styles in a layout/global stylesheet the JS
+  // entry does not import (Next.js layout). Import it once from the synthetic
+  // document so Tailwind/CSS projects keep their design.
+  const cssImport = ['src/app/globals.css', 'src/globals.css', 'src/index.css', 'src/style.css', 'src/styles.css']
+    .filter(candidate => paths.has(candidate))
+    .map(candidate => `import ${JSON.stringify(`./${candidate}`)};`)
+    .join('\n');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Simulation</title>
+</head>
+<body>
+<div id="root"></div>
+<div id="app"></div>
+${cssImport ? `<script type="module">
+${cssImport}
+</script>
+` : ''}<script type="module" src="./${entry}"></script>
+</body>
+</html>`;
+  return { path: 'index.html', blob: new Blob([html], { type: 'text/html' }) };
 }
 
 /** Detect the small, safe subset of project layouts that need transpilation. */
@@ -185,18 +236,29 @@ export async function bundleVisualFolder(
     .sort((a, b) => (a.path.split('/').length - b.path.split('/').length)
       || (/^index\.html?$/i.test(a.path) ? -1 : /^index\.html?$/i.test(b.path) ? 1 : 0)
       || a.path.localeCompare(b.path))[0];
-  if (!htmlEntry) throw new Error('A simulation folder needs an index.html (or another .html entry file).');
-  if (await looksLikeBrowserProject(clean, htmlEntry)) {
+  const effectiveEntry = htmlEntry
+    ?? (() => {
+      // No HTML shell is fine when the archive has a recognizable client entry
+      // (src/main.tsx, src/app/page.tsx, …): synthesize the document instead of
+      // refusing the whole simulation for a missing boilerplate file.
+      const synthesized = synthesizeHtmlEntry(clean);
+      if (!synthesized) {
+        throw new Error('A simulation folder needs an index.html — or a client entry like src/main.tsx or src/app/page.tsx — to run from.');
+      }
+      clean.unshift(synthesized);
+      return synthesized;
+    })();
+  if (await looksLikeBrowserProject(clean, effectiveEntry)) {
     const { bundleProjectFolder } = await import('./projectBundle');
-    return bundleProjectFolder(clean, htmlEntry.path, title, options);
+    return bundleProjectFolder(clean, effectiveEntry.path, title, options);
   }
-  const htmlDir = htmlEntry.path.includes('/')
-    ? htmlEntry.path.slice(0, htmlEntry.path.lastIndexOf('/') + 1).toLowerCase()
+  const htmlDir = effectiveEntry.path.includes('/')
+    ? effectiveEntry.path.slice(0, effectiveEntry.path.lastIndexOf('/') + 1).toLowerCase()
     : '';
   const assets = new Map<string, Asset>();
   const byBasename = new Map<string, Asset[]>();
   for (const item of clean) {
-    if (item === htmlEntry) continue;
+    if (item === effectiveEntry) continue;
     const asset = await readAsset(item.path, item.blob);
     assets.set(asset.lower, asset);
     // Suffix aliases let HTML reference `js/app.js` or `app.js` regardless of
@@ -340,8 +402,11 @@ var aliases=${escapeScriptClose(JSON.stringify(assetAliases))};
 for(var alias in aliases){var target=A[aliases[alias]];if(target)A[alias]=target;}
 window.__PK_VISUAL_ASSETS__=A;
 var origFetch=window.fetch&&window.fetch.bind(window);
-function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').toLowerCase();var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
-window.fetch=function(input,init){try{var url=typeof input==='string'?input:(input&&input.url)||'';if(!/^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url)){var r=assetResponse(url);if(r)return Promise.resolve(r);}}catch(e){}return origFetch?origFetch(input,init):Promise.reject(new Error('fetch unavailable'));};
+function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').replace(/^\\//,'').toLowerCase();try{k=decodeURIComponent(k);}catch(_e){}var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
+window.fetch=function(input,init){try{var url=typeof input==='string'?input:(input&&input.url)||'';if(!/^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url)){var r=assetResponse(url);if(r)return Promise.resolve(r);}
+var pkBase=/^blob:(https?:\\/\\/[^\\/?#]+)/i.exec(String(window.location&&window.location.href||''));
+if(pkBase){try{var pkU=new URL(url,pkBase[1]+'/');var pkR=assetResponse((pkU.pathname||'')+(pkU.search||''));if(pkR)return Promise.resolve(pkR);}catch(_e){}}
+}catch(e){}return origFetch?origFetch(input,init):Promise.reject(new Error('fetch unavailable'));};
 }catch(e){}})();<\/script>`;
   const headClose = html.toLowerCase().indexOf('</head>');
   html = headClose >= 0

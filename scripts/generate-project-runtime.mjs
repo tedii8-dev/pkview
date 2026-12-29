@@ -23,6 +23,10 @@ import * as JSXRuntime from 'react/jsx-runtime';
 import * as JSXDevRuntime from 'react/jsx-dev-runtime';
 import * as clsx from 'clsx';
 import * as tailwindMerge from 'tailwind-merge';
+import * as LucideReact from 'lucide-react';
+import * as Marked from 'marked';
+import * as DOMPurifyModule from 'dompurify';
+import * as Motion from 'motion/react';
 import * as THREE from 'three';
 import * as OrbitControls from 'three/examples/jsm/controls/OrbitControls.js';
 
@@ -72,9 +76,13 @@ import * as JSXRuntime from 'react/jsx-runtime';
 import * as JSXDevRuntime from 'react/jsx-dev-runtime';
 import * as clsx from 'clsx';
 import * as tailwindMerge from 'tailwind-merge';
+import * as LucideReact from 'lucide-react';
+import * as Marked from 'marked';
+import * as DOMPurifyModule from 'dompurify';
+import * as Motion from 'motion/react';
 import * as THREE from 'three';
 ${importLines}
-export { React, ReactDOMClient, ReactDOM, JSXRuntime, JSXDevRuntime, clsx, tailwindMerge, THREE, ${ADDONS.map(([namespace]) => namespace).join(', ')} };
+export { React, ReactDOMClient, ReactDOM, JSXRuntime, JSXDevRuntime, clsx, tailwindMerge, LucideReact, Marked, DOMPurifyModule, Motion, THREE, ${ADDONS.map(([namespace]) => namespace).join(', ')} };
 `;
 
 const result = await esbuild.build({
@@ -99,6 +107,13 @@ const definitions = [
   ['react/jsx-dev-runtime', 'JSXDevRuntime', JSXDevRuntime],
   ['clsx', 'clsx', clsx],
   ['tailwind-merge', 'tailwindMerge', tailwindMerge],
+  // Packages uploaded simulations import most often after React itself.
+  ['lucide-react', 'LucideReact', LucideReact],
+  ['marked', 'Marked', Marked],
+  ['dompurify', 'DOMPurifyModule', DOMPurifyModule],
+  ['motion/react', 'Motion', Motion],
+  // The package root and /react specifier both resolve to the same animation API.
+  ['motion', 'Motion', Motion],
   ['three', 'THREE', THREE],
 ];
 for (const [namespace, specifier] of ADDONS) {
@@ -109,9 +124,17 @@ for (const [namespace, specifier] of ADDONS) {
   definitions.push([specifier.replace(/^three\/examples\/jsm\//, 'three/addons/'), namespace, module]);
 }
 
+/** Static export surface for one namespace object (CJS APIs live on `default`). */
+function exportNamesOf(value) {
+  const names = new Set(Object.keys(value).filter(name => name !== 'default' && /^[A-Za-z_$][\w$]*$/.test(name)));
+  const fallback = value.default && typeof value.default === 'object' ? value.default : null;
+  if (fallback) for (const name of Object.keys(fallback)) if (/^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+  return [...names].sort();
+}
+
 const modules = Object.fromEntries(definitions.map(([specifier, namespace, value]) => [specifier, {
   namespace,
-  exports: Object.keys(value).filter(name => name !== 'default' && /^[A-Za-z_$][\w$]*$/.test(name)).sort(),
+  exports: exportNamesOf(value),
 }]));
 const manifest = { version: 1, shared: 'pk-vendor-shared', modules };
 

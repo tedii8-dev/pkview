@@ -51,7 +51,8 @@ import { attachInlineVisualGestures } from './lib/inlineVisualGestures';
 import { StorageMeter } from './components/StoragePanel';
 import { ConfirmModal, PromptModal, YouTubeModal, ImageModal, VisualModal, type VisualInsertResult } from './components/modals';
 import { VisualViewer } from './components/VisualViewer';
-import { bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder } from './lib/visualBundle';
+import { filesFromDataTransfer, looksLikeVisualFolder } from './lib/visualBundle';
+import { bundleVisualFolderAsync, bundleVisualZipAsync } from './lib/visualBundleClient';
 import { getLocalVisualRecord, getAllLocalVisualRecords, hydrateVisuals, registerImportedVisual, registerPreparedVisual, getLocalVisualMeta, resolveLocalVisual, dataUrlToBlobGeneral } from './lib/visualsStore';
 import { buildVisualMarker, classifyByName, fencedCodeBlock, prepareVisualBlob, extensionOf, getVisualReferences } from './lib/visualMarker';
 import { detectRunnableCodePaste, isZipBlob } from './lib/codeHygiene';
@@ -3217,6 +3218,25 @@ export const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '
         }
       }
 
+      // Inline simulations boot only on explicit request. Auto-running every
+      // stored simulation on reload (multi-megabyte projects each spawning a
+      // full app) made opening notes with several of them feel frozen; the
+      // poster above stays until the user asks for it.
+      const runBtn = target.closest('.visual-run-btn') as HTMLElement | null;
+      if (runBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const card = runBtn.closest('.visual-simulation-card') as HTMLElement | null;
+        const frame = card?.querySelector('iframe[data-src]') as HTMLIFrameElement | null;
+        if (frame) {
+          frame.setAttribute('src', frame.getAttribute('data-src') || '');
+          frame.removeAttribute('data-src');
+          frame.style.display = 'block';
+        }
+        runBtn.remove();
+        return;
+      }
+
       const triggerBtn = target.closest('.media-adjust-trigger') as HTMLElement | null;
       const mediaWrapper = target.closest('.media-embed-wrapper') as HTMLElement | null;
       const img = target.closest('img') as HTMLImageElement | null;
@@ -4722,7 +4742,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
       // Only manifest/Markdown study packs create a new note; plain simulation
       // ZIPs pasted or dropped into the editor stay inline in the current note.
       if (onImportZip && await looksLikeStudyPackZip(file) && await onImportZip(file)) return true;
-      const prepared = await bundleVisualZip(file);
+      const prepared = await bundleVisualZipAsync(file);
       const id = await registerPreparedVisual(prepared, file.name);
       return insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
     }
@@ -5975,7 +5995,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                     const anchor = captureInsertion();
                     flushPendingContent();
                     try {
-                      const prepared = await bundleVisualFolder(dropped);
+                      const prepared = await bundleVisualFolderAsync(dropped);
                       const id = await registerPreparedVisual(prepared, `${prepared.title}/index.html`);
                       insertForSection(anchor, `\n${buildVisualMarker(id, 'center', 'large')}\n`);
                     } catch (error: any) { showToast?.('Folder could not be bundled: ' + error.message, 'error'); }
@@ -6000,7 +6020,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                       } else if (isVisualDrop(file)) {
                         if (zipFlags[files.indexOf(file)] || /\.zip$/i.test(file.name || '')) {
                           if (onImportZip && await looksLikeStudyPackZip(file) && await onImportZip(file)) return;
-                          const prepared = await bundleVisualZip(file);
+                          const prepared = await bundleVisualZipAsync(file);
                           const id = await registerPreparedVisual(prepared, file.name);
                           markers.push(buildVisualMarker(id, 'center', 'large'));
                         } else {

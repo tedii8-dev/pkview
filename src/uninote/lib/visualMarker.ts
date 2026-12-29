@@ -257,27 +257,83 @@ async function readBlobText(blob: Blob): Promise<string> {
   });
 }
 
-/** Deterministic, content-preserving repair for an SVG visual blob. */
+/**
+ * Cheap digest for the repair memo (FNV-1a over both ends plus the length).
+ * A collision at worst re-runs a pure repair; it can never corrupt data.
+ * Full SHA-256 was rejected deliberately: visual hydration runs on every boot
+ * and on every realtime sync push, and hashing megabytes each time was part
+ * of the reload jank this memo removes.
+ */
+function repairDigest(text: string, mime: string): string {
+  const sample = 8_192;
+  let seed = 0x811c9dc5;
+  const step = (value: string) => {
+    for (let i = 0; i < value.length; i++) {
+      seed ^= value.charCodeAt(i);
+      seed = Math.imul(seed, 0x01000193) >>> 0;
+    }
+  };
+  step(mime);
+  step(String(text.length));
+  step(text.slice(0, sample));
+  if (text.length > sample) step(text.slice(-sample));
+  return seed.toString(16) + ':' + text.length;
+}
+
+const repairMemo = new Map<string, RepairVisualResult | null>();
+const REPAIR_MEMO_LIMIT = 48;
+
+function rememberRepair(key: string, value: RepairVisualResult | null): void {
+  repairMemo.set(key, value);
+  while (repairMemo.size > REPAIR_MEMO_LIMIT) {
+    const oldest = repairMemo.keys().next().value as string;
+    repairMemo.delete(oldest);
+  }
+}
+
+export interface RepairVisualResult {
+  blob: Blob;
+  mime: string;
+  kind: VisualKind;
+  sourceKind: VisualSourceKind;
+  ext: string;
+  diagnostics?: ScriptDiagnostic[];
+}
+
+/** Deterministic, content-preserving repair for an HTML/SVG visual blob. */
 export async function repairVisualBlob(
   blob: Blob,
   mime: string,
   originalSourceKind?: VisualSourceKind,
-): Promise<{ blob: Blob; mime: string; kind: VisualKind; sourceKind: VisualSourceKind; ext: string; diagnostics?: ScriptDiagnostic[] } | null> {
+): Promise<RepairVisualResult | null> {
   // Legacy HTML simulations saved before chat-artifact cleanup may carry
   // "Use code with caution." or mangled template literals. Repair them on
   // hydration too, so already-saved notes (including cloud ones) self-heal.
   if (mime === 'text/html') {
     const source = await readBlobText(blob).catch(() => '');
     if (!source) return null;
+    // Hydration calls this for every referenced visual on boot and after every
+    // realtime sync push. Repairing is pure and deterministic, so an identical
+    // document must never pay the cost twice.
+    const memoKey = repairDigest(source, mime);
+    if (repairMemo.has(memoKey)) return repairMemo.get(memoKey)!;
+    // Compiler-generated documents (bundled multi-file projects) already went
+    // through hygiene per source file and are routinely megabytes. Re-running
+    // the chat-repair pass over them served no purpose and was the main cause
+    // of multi-second reload freezes; the current-bridge marker proves they
+    // were produced by this pipeline.
     const withoutRejectedPatch = stripLegacyVisualRuntimePatch(source);
-    const hygiene = cleanVisualSource(withoutRejectedPatch);
+    const hugeWithCurrentBridge = withoutRejectedPatch.length > 1_000_000
+      && withoutRejectedPatch.includes('__pkVisualBridgeMode:1');
+    const hygiene = hugeWithCurrentBridge
+      ? { text: withoutRejectedPatch, repaired: false, diagnostics: [] as ScriptDiagnostic[] }
+      : cleanVisualSource(withoutRejectedPatch);
     // Ordinary HTML keeps native document.write semantics. Install or upgrade
     // only the display bridge; old synthetic writer patches are removed from
     // the in-memory representation. Do not skip legacy bridges here: inline
     // previews use this same repair path, and the original blob stays untouched.
     const withRuntime = injectVisualBridge(hygiene.text);
-    if (withRuntime === source) return null;
-    return {
+    const result: RepairVisualResult | null = withRuntime === source ? null : {
       blob: new Blob([withRuntime], { type: 'text/html' }),
       mime: 'text/html', kind: 'simulation',
       // The stored document is HTML, but the viewer's Source tab and cloud
@@ -286,6 +342,8 @@ export async function repairVisualBlob(
         ? originalSourceKind : 'html',
       ext: 'html', diagnostics: hygiene.diagnostics,
     };
+    rememberRepair(memoKey, result);
+    return result;
   }
   if (mime !== 'image/svg+xml') return null;
   const source = await readBlobText(blob).catch(() => '');
@@ -414,7 +472,40 @@ const BRIDGE_SCRIPT = `<script>(function(){try{
 var gesturesEnabled=false;
 var mem={};var shim={getItem:function(k){return k in mem?mem[k]:null;},setItem:function(k,v){mem[k]=String(v);},removeItem:function(k){delete mem[k];},clear:function(){mem={};},key:function(i){var ks=Object.keys(mem);return i<ks.length?ks[i]:null;},get length(){return Object.keys(mem).length;}};
 try{Object.defineProperty(window,'localStorage',{value:shim,configurable:true});Object.defineProperty(window,'sessionStorage',{value:shim,configurable:true});}catch(e){}
-function report(m){try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:String(m||'').slice(0,400)},'*');}catch(_){}
+/* Simulation code written for a normal page resolves asset URLs against
+   document.baseURI / import.meta.url / location.href. A sandboxed visual
+   document lives at a blob: URL, and per the URL spec a blob: URL cannot be a
+   base - every such "new URL(relative, base)" threw "Invalid URL" even though
+   the same code worked from a file or localhost. Rescue exactly that case:
+   when the base is a blob: URL, fall back to its inner origin root, where the
+   asset fetch shim serves the project's embedded files. */
+try{
+  var NativeURL=window.URL;
+  function PkURL(input,base){
+    if(arguments.length>1){
+      try{return new NativeURL(String(input),String(base));}
+      catch(err){
+        var pkBase=String(base);
+        var pkMatch=/^blob:(https?:\\/\\/[^\\/?#]+)/i.exec(pkBase);
+        if(pkMatch){return new NativeURL(String(input),pkMatch[1]+'/');}
+        throw err;
+      }
+    }
+    return new NativeURL(String(input));
+  }
+  PkURL.prototype=NativeURL.prototype;
+  for(var pkNames=Object.getOwnPropertyNames(NativeURL),pkI=0;pkI<pkNames.length;pkI++){
+    var pkN=pkNames[pkI];
+    if(pkN==='prototype'||pkN==='length'||pkN==='name')continue;
+    try{var pkD=Object.getOwnPropertyDescriptor(NativeURL,pkN);if(pkD)Object.defineProperty(PkURL,pkN,pkD);}catch(_){}
+  }
+  try{Object.defineProperty(window,'URL',{value:PkURL,configurable:true,writable:true});}catch(_){try{window.URL=PkURL;}catch(__){}}
+}catch(_){}
+var reportCount=0;
+function report(m){
+  if(reportCount<25){reportCount++;}
+  else{if(reportCount===25){reportCount++;try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:'+ additional script errors suppressed to keep Pk-Note responsive'},'*');}catch(_){}}return;}
+  try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:String(m||'').slice(0,400)},'*');}catch(_){}
   try{if(document.getElementById('__pk-visual-error'))return;
     var box=document.createElement('div');box.id='__pk-visual-error';
     box.style.cssText='position:fixed;left:8px;right:8px;top:8px;z-index:2147483000;background:rgba(69,10,10,.94);color:#fecaca;border:1px solid rgba(248,113,113,.5);border-radius:10px;padding:8px 12px;font:12px/1.45 ui-monospace,monospace;box-shadow:0 8px 24px rgba(0,0,0,.45);display:flex;gap:8px;align-items:flex-start';

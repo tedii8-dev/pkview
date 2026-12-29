@@ -111,7 +111,7 @@ function resolveFile(files: Map<string, ProjectBundleFile>, raw: string): string
   return null;
 }
 
-function wrapperForModule(runtime: ProjectRuntime, specifier: string): string {
+function wrapperForModule(runtime: ProjectRuntime, specifier: string, summaries?: Map<string, BareImportSummary>): string {
   const definition = runtime.manifest.modules[specifier];
   if (!definition) throw new Error(`Unsupported package "${specifier}".`);
   const namespace = definition.namespace;
@@ -119,7 +119,15 @@ function wrapperForModule(runtime: ProjectRuntime, specifier: string): string {
   let source = `import { ${namespace} as __pkNs } from ${JSON.stringify(runtime.manifest.shared)};\n`
     + 'const __pkDefault = __pkNs.default !== undefined ? __pkNs.default : __pkNs;\n'
     + 'export default __pkDefault;\n';
-  definition.exports.forEach((name, index) => {
+  // A name the manifest does not list must NEVER refuse the whole compile:
+  // it degrades to an undefined binding (an icon that draws nothing, a helper
+  // that is undefined) so one exotic import cannot break the project.
+  const names = new Set<string>(definition.exports);
+  const summary = summaries?.get(specifier) || summaries?.get(normalizeBareSpecifier(specifier));
+  if (summary) for (const name of summary.names) {
+    if (name !== 'default' && /^[A-Za-z_$][\w$]*$/.test(name)) names.add(name);
+  }
+  [...names].forEach((name, index) => {
     source += `const __pkExport${index} = __pkNs[${JSON.stringify(name)}]; export { __pkExport${index} as ${name} };\n`;
   });
   return source;
@@ -235,8 +243,11 @@ var aliases=${escapeScriptClose(JSON.stringify(assetAliases))};
 for(var alias in aliases){var target=A[aliases[alias]];if(target)A[alias]=target;}
 window.__PK_VISUAL_ASSETS__=A;
 var originalFetch=window.fetch&&window.fetch.bind(window);
-function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').toLowerCase();var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
-window.fetch=function(input,init){try{var url=typeof input==='string'?input:(input&&input.url)||'';if(!/^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url)){var r=assetResponse(url);if(r)return Promise.resolve(r);}}catch(e){}return originalFetch?originalFetch(input,init):Promise.reject(new Error('fetch unavailable'));};
+function assetResponse(path){var k=String(path||'').replace(/^\\.\\//,'').replace(/^\\//,'').toLowerCase();try{k=decodeURIComponent(k);}catch(_e){}var a=A[k]||A[k.replace(/^.*\\//,'')];if(!a)return null;var body=a.text!==undefined?a.text:a.dataUrl;return new Response(body,{status:200,headers:{'Content-Type':a.mime}});}
+window.fetch=function(input,init){try{var url=typeof input==='string'?input:(input&&input.url)||'';if(!/^(?:[a-z][a-z\\d+.-]*:|\\/\\/)/i.test(url)){var r=assetResponse(url);if(r)return Promise.resolve(r);}
+var pkBase=/^blob:(https?:\\/\\/[^\\/?#]+)/i.exec(String(window.location&&window.location.href||''));
+if(pkBase){try{var pkU=new URL(url,pkBase[1]+'/');var pkR=assetResponse((pkU.pathname||'')+(pkU.search||''));if(pkR)return Promise.resolve(pkR);}catch(_e){}}
+}catch(e){}return originalFetch?originalFetch(input,init):Promise.reject(new Error('fetch unavailable'));};
 }catch(e){}})();<\/script>`;
 }
 
@@ -390,7 +401,7 @@ async function compileProject(
     async load(id: string) {
       if (id === entryId) return entrySource;
       if (id === sharedId) return runtime.vendorCode;
-      if (id.startsWith('\0pk-project-vendor:')) return wrapperForModule(runtime, id.slice('\0pk-project-vendor:'.length));
+      if (id.startsWith('\0pk-project-vendor:')) return wrapperForModule(runtime, id.slice('\0pk-project-vendor:'.length), bareImports);
       if (id.startsWith('\0pk-project-unsupported:')) return unsupportedModuleSource(id.slice('\0pk-project-unsupported:'.length), bareImports);
       if (!id.startsWith('file:')) throw new Error(`Unknown project module ${id}`);
       const path = id.slice(5);

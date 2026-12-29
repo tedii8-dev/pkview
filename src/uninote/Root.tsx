@@ -72,6 +72,24 @@ function registerServiceWorker() {
   }).catch(() => undefined);
 }
 
+const BOOT_STEP_TIMEOUT_MS = 12_000;
+
+/**
+ * Startup must never hang on one stalled step (a blocked database, a wedged
+ * handle query, a slow filesystem): each phase is raced against a timeout and
+ * the application proceeds with whatever hydrated. Steps that lose the race
+ * keep running and their stores still notify the UI when they finish.
+ */
+function withBootTimeout<T>(promise: Promise<T>, label: string): Promise<T | null> {
+  return Promise.race([
+    promise,
+    new Promise<null>(resolve => setTimeout(() => {
+      console.warn(`Startup step "${label}" exceeded ${BOOT_STEP_TIMEOUT_MS}ms; continuing without it.`);
+      resolve(null);
+    }, BOOT_STEP_TIMEOUT_MS)),
+  ]);
+}
+
 export default function Root() {
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -84,11 +102,11 @@ export default function Root() {
       try {
         // Restore the handle before hydrating any store. Permission is queried,
         // never requested during startup, so this cannot trigger a picker prompt.
-        await restoreFolderVault();
-        await hydrateLocalStore();
-        try { await initializeMediaVault(); }
+        await withBootTimeout(restoreFolderVault(), 'folder vault');
+        await withBootTimeout(hydrateLocalStore(), 'device storage');
+        try { await withBootTimeout(initializeMediaVault(), 'image vault'); }
         catch { reportStorageFailure('Legacy image migration could not complete. The original data was kept; no notes or images were pruned.'); }
-        await restoreFolderVaultData();
+        await withBootTimeout(restoreFolderVaultData(), 'folder vault data');
         // Installed apps may request permanent browser storage silently. Folder
         // vaulting remains an explicit sidebar choice, not a hidden permission.
         void requestPersistentStorageIfInstalled();

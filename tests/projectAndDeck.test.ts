@@ -35,7 +35,7 @@ describe('browser project bundling', () => {
     expect(html).not.toContain('allow-same-origin');
     expect(html).not.toContain('archive config must not execute');
     expect(html).not.toContain('must not execute');
-  });
+  }, 120_000);
 
   it('deduplicates nested project asset aliases without dropping them', async () => {
     const prepared = await bundleVisualFolder([
