@@ -1,5 +1,12 @@
 # Pk-Note — Complete Handoff for the Next Coding Agent
 
+> ⚠️ **ARCHIVED 2026-12-29 — superseded by `INCIDENT-29.md` (read that first).**
+> This document describes the **retired Firebase lineage** that lives on branch
+> `arena/e379b19f-pkview` (commits `e4a4772…999a3b1`). The **current app** is the
+> Supabase lineage — `main` @ `02d4189` (email/password auth via `AuthModal`,
+> **no Google sign-in**, hardened VS/code visual pipeline). Do not deploy the old
+> branch, and do not follow the "working branch" instruction below.
+
 > Read this first. It contains **everything the user requested so far**, **what is verifiably working right now**, and the **nuances/traps** that will bite you if you don't know them. Where a claim has evidence (commit, deployment, test), the evidence is cited. Where something is *not* done, it says so plainly.
 
 ---

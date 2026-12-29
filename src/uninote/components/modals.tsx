@@ -1084,10 +1084,10 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
                         type="button"
                         onClick={(e) => { e.stopPropagation(); folderInputRef.current?.click(); }}
                         className="mt-1 px-3 py-1.5 rounded-xl bg-violet-500/15 border border-violet-500/25 text-violet-200 hover:bg-violet-500/25 text-xs font-semibold transition-colors"
+                        title="Choose a folder of visual files"
                       >
-                        Upload simulation folder / ZIP
+                        Choose folder
                       </button>
-                      <p className="text-[11px] text-text/40">Multi-file folders are bundled into one interactive visual</p>
                     </div>
                   ) : (
                     <div className="relative rounded-2xl border border-white/10 bg-black/40 p-3 flex items-center gap-3">

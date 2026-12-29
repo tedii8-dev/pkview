@@ -22,7 +22,10 @@ interface VisualViewerProps {
 type PointerId = number | string;
 type PointerSample = { x: number; y: number; bridged: boolean };
 type PinchState = { distance: number; center: { x: number; y: number } };
+type ViewMode = 'fixed' | 'zoom';
 const clampScale = (value: number) => Math.min(6, Math.max(0.25, value));
+const isSimulationRecord = (record: VisualRecord | null) =>
+  record?.kind === 'simulation' || record?.mime === 'text/html';
 
 /** Convert coordinates local to a transformed iframe into parent viewport pixels. */
 const iframePoint = (frame: HTMLIFrameElement, x: number, y: number) => {
@@ -42,6 +45,8 @@ export const VisualViewer: React.FC<VisualViewerProps> = ({ visualId, onClose })
 
 const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = ({ visualId, onClose }) => {
   const [record, setRecord] = useState<VisualRecord | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>('fixed');
+  const isSimulation = isSimulationRecord(record);
   const [originalRecord, setOriginalRecord] = useState<VisualRecord | null>(null);
   const [failed, setFailed] = useState(false);
   const [scale, setScale] = useState(1);
@@ -108,6 +113,11 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
       // useMemo can be revoked by an effect cleanup while the DOM still uses it.
       const url = URL.createObjectURL(rec.blob);
       blobUrlRef.current = url;
+      // Simulations open fixed so their own touch controls remain usable.
+      // Diagrams retain the existing zoom-first experience.
+      setViewMode(isSimulationRecord(rec) ? 'fixed' : 'zoom');
+      setScale(1);
+      setOffset({ x: 0, y: 0 });
       setOriginalRecord(original);
       setRecord(rec);
       setBlobUrl(url);
@@ -178,7 +188,12 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
       if (!d || d.__pkVisualBridge !== 1) return;
       if (d.type === 'runtime-error' && typeof d.message === 'string') {
         setRuntimeError(d.message.slice(0, 400));
-      } else if (d.type === 'wheel' && Number.isFinite(d.deltaY)) {
+        return;
+      }
+      // Fixed mode is deliberately gesture-transparent: the simulation keeps
+      // its own pointer, wheel and double-click behavior.
+      if (viewMode === 'fixed') return;
+      if (d.type === 'wheel' && Number.isFinite(d.deltaY)) {
         const delta = d.deltaY!;
         if (delta === 0) return;
         const factor = d.ctrlKey ? (delta < 0 ? 1.12 : 1 / 1.12) : (delta < 0 ? 1.08 : 1 / 1.08);
@@ -198,7 +213,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [beginPointer, movePointer, endPointer]);
+  }, [beginPointer, movePointer, endPointer, viewMode]);
 
   useEffect(() => {
     if (!visualId) return;
@@ -213,18 +228,20 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
         }
         onClose();
       }
-      if (e.key === '+' || e.key === '=') setScale(s => Math.min(6, s * 1.2));
-      if (e.key === '-') setScale(s => Math.max(0.25, s / 1.2));
-      if (e.key === '0') { setScale(1); setOffset({ x: 0, y: 0 }); }
+      if (viewMode === 'zoom') {
+        if (e.key === '+' || e.key === '=') setScale(s => Math.min(6, s * 1.2));
+        if (e.key === '-') setScale(s => Math.max(0.25, s / 1.2));
+        if (e.key === '0') { setScale(1); setOffset({ x: 0, y: 0 }); }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [visualId, onClose]);
+  }, [visualId, onClose, viewMode]);
 
   // Wheel zoom (trackpad pinch arrives as wheel+ctrl in most browsers).
   useEffect(() => {
     const stage = stageRef.current;
-    if (!stage || !visualId) return;
+    if (!stage || !visualId || viewMode === 'fixed') return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const factor = e.ctrlKey ? (e.deltaY < 0 ? 1.12 : 1 / 1.12) : (e.deltaY < 0 ? 1.08 : 1 / 1.08);
@@ -232,7 +249,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     };
     stage.addEventListener('wheel', onWheel, { passive: false });
     return () => stage.removeEventListener('wheel', onWheel);
-  }, [visualId, showSource]);
+  }, [visualId, showSource, viewMode]);
 
   const resetView = useCallback(() => {
     pointersRef.current.clear();
@@ -241,7 +258,28 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     setOffset({ x: 0, y: 0 });
   }, []);
 
+  const changeViewMode = (mode: ViewMode) => {
+    if (mode === 'fixed') {
+      pointersRef.current.clear();
+      pinchRef.current = null;
+      setScale(1);
+      setOffset({ x: 0, y: 0 });
+    }
+    setViewMode(mode);
+  };
+
+  const postViewMode = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage({
+      __pkVisualBridge: 1, type: 'view-mode', mode: viewMode,
+    }, '*');
+  }, [viewMode]);
+
+  useEffect(() => {
+    postViewMode();
+  }, [postViewMode, blobUrl, frameKey, showSource]);
+
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (viewMode === 'fixed') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     beginPointer(e.pointerId, e.clientX, e.clientY, false);
     // Capture on the stage, not e.target. An image, SVG, or other child can
@@ -249,6 +287,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     try { stageRef.current?.setPointerCapture(e.pointerId); } catch { /* pointer may already be captured by the iframe */ }
   };
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (viewMode === 'fixed') return;
     movePointer(e.pointerId, e.clientX, e.clientY);
   };
   const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -299,6 +338,9 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
       const url = URL.createObjectURL(next.blob);
       const previous = blobUrlRef.current;
       blobUrlRef.current = url;
+      setViewMode('fixed');
+      setScale(1);
+      setOffset({ x: 0, y: 0 });
       setRecord(next);
       setBlobUrl(url);
       setSvgDiagnostic(null);
@@ -307,7 +349,6 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
     } catch { /* keep the original diagnostic available */ }
   };
 
-  const isSimulation = record?.kind === 'simulation' || record?.mime === 'text/html';
   const kindLabel = record?.sourceKind === 'js' ? 'JavaScript simulation'
     : record?.sourceKind === 'css' ? 'CSS visual'
     : record?.sourceKind === 'json' ? 'JSON data'
@@ -335,11 +376,33 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                   <p className="text-[11px] text-text/45">{kindLabel}{record?.sourceKind && record.sourceKind !== 'html' ? ` · ${record.sourceKind}` : ''}</p>
                 </div>
               </div>
-              <div className="flex items-center gap-0.5 ml-auto">
-                <button type="button" className={toolBtn} onClick={() => setScale(s => clampScale(s / 1.25))} title="Zoom out" aria-label="Zoom out"><ZoomOut className="w-4.5 h-4.5" /></button>
-                <span className="text-xs font-mono text-text/70 w-12 text-center" aria-live="polite">{Math.round(scale * 100)}%</span>
-                <button type="button" className={toolBtn} onClick={() => setScale(s => clampScale(s * 1.25))} title="Zoom in" aria-label="Zoom in"><ZoomIn className="w-4.5 h-4.5" /></button>
-                <button type="button" className={cn(toolBtn, scale === 1 && 'text-accent')} onClick={resetView} title="Fit / reset view" aria-label="Fit or reset view"><RotateCcw className="w-4 h-4" /></button>
+              <div className="flex items-center gap-2 ml-auto flex-wrap justify-end">
+                <div className="flex items-center rounded-xl border border-white/10 bg-white/[0.04] p-0.5" aria-label="View mode">
+                  <button
+                    type="button"
+                    aria-label="Fixed view"
+                    aria-pressed={viewMode === 'fixed'}
+                    title="Fixed view: keep the visual controls interactive"
+                    onClick={() => changeViewMode('fixed')}
+                    className={cn('min-h-[40px] px-3 rounded-lg text-xs font-semibold transition-colors', viewMode === 'fixed' ? 'bg-accent text-on-accent' : 'text-text/60 hover:bg-white/10 hover:text-text')}
+                  >Fixed</button>
+                  <button
+                    type="button"
+                    aria-label="Zoom view"
+                    aria-pressed={viewMode === 'zoom'}
+                    title="Zoom view: pan, scroll or pinch"
+                    onClick={() => changeViewMode('zoom')}
+                    className={cn('min-h-[40px] px-3 rounded-lg text-xs font-semibold transition-colors', viewMode === 'zoom' ? 'bg-accent text-on-accent' : 'text-text/60 hover:bg-white/10 hover:text-text')}
+                  >Zoom</button>
+                </div>
+                {viewMode === 'zoom' && (
+                  <div className="flex items-center gap-0.5" aria-label="Zoom controls">
+                    <button type="button" className={toolBtn} onClick={() => setScale(s => clampScale(s / 1.25))} title="Zoom out" aria-label="Zoom out"><ZoomOut className="w-4.5 h-4.5" /></button>
+                    <span className="text-xs font-mono text-text/70 w-12 text-center" aria-live="polite">{Math.round(scale * 100)}%</span>
+                    <button type="button" className={toolBtn} onClick={() => setScale(s => clampScale(s * 1.25))} title="Zoom in" aria-label="Zoom in"><ZoomIn className="w-4.5 h-4.5" /></button>
+                    <button type="button" className={cn(toolBtn, scale === 1 && 'text-accent')} onClick={resetView} title="Fit / reset view" aria-label="Fit or reset view"><RotateCcw className="w-4 h-4" /></button>
+                  </div>
+                )}
                 {isSimulation && (
                   <button type="button" className={toolBtn} onClick={() => { setFrameState('loading'); setRuntimeError(null); setFrameKey(k => k + 1); }} title="Reload simulation" aria-label="Reload simulation"><RefreshCw className="w-4 h-4" /></button>
                 )}
@@ -356,7 +419,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
             <div
               ref={stageRef}
               data-testid="visual-gesture-stage"
-              className="relative flex-1 min-h-0 overflow-hidden touch-none select-none cursor-grab active:cursor-grabbing"
+              className={cn('relative flex-1 min-h-0 overflow-hidden select-none', viewMode === 'fixed' ? 'touch-auto cursor-default' : 'touch-none cursor-grab active:cursor-grabbing')}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -364,7 +427,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
               onLostPointerCapture={onPointerUp}
               onContextMenu={event => event.preventDefault()}
               onDragStart={event => event.preventDefault()}
-              onDoubleClick={() => setScale(s => (s > 1.5 ? 1 : 2))}
+              onDoubleClick={() => { if (viewMode === 'zoom') setScale(s => (s > 1.5 ? 1 : 2)); }}
             >
               {failed && (
                 <div className="h-full flex flex-col items-center justify-center gap-2 text-center p-6">
@@ -380,7 +443,7 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                       to its border. The same stage also preserves raster fit. */}
                   <div
                     className={cn(isSimulation ? 'w-full h-full max-w-6xl mx-auto' : 'w-full h-full flex items-center justify-center')}
-                    style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`, transformOrigin: 'center center' }}
+                    style={{ transform: viewMode === 'zoom' ? `translate(${offset.x}px, ${offset.y}px) scale(${scale})` : 'none', transformOrigin: 'center center' }}
                   >
                     {isSimulation ? (
                       <iframe
@@ -391,10 +454,10 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                         sandbox="allow-scripts"
                         allow="fullscreen; pointer-lock"
                         allowFullScreen
-                        onLoad={() => setFrameState('ready')}
+                        onLoad={() => { setFrameState('ready'); postViewMode(); }}
                         onError={() => setFrameState('error')}
-                        className="block w-full h-full min-h-[240px] rounded-2xl border border-white/15 bg-[#0c0c0e] shadow-2xl pointer-events-auto touch-none"
-                        style={{ touchAction: 'none' }}
+                        className={cn('block w-full h-full min-h-[240px] rounded-2xl border border-white/15 bg-[#0c0c0e] shadow-2xl pointer-events-auto', viewMode === 'fixed' ? 'touch-auto' : 'touch-none')}
+                        style={{ touchAction: viewMode === 'fixed' ? 'auto' : 'none' }}
                       />
                     ) : (
                       // eslint-disable-next-line @next/next/no-img-element -- blob: URL from the local vault; next/image cannot optimise it
@@ -452,7 +515,9 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
             </div>
 
             <p className="px-4 py-2 text-[11px] text-text/40 border-t border-white/10 bg-surface/95">
-              Drag to pan · scroll or pinch to zoom · double-click to toggle 200% · Esc to close
+              {viewMode === 'fixed'
+                ? `Fixed view · ${isSimulation ? 'simulation controls stay interactive' : 'choose Zoom to pan or zoom'} · Esc to close`
+                : 'Drag to pan · scroll or pinch to zoom · double-click to toggle 200% · Esc to close'}
               {isSimulation ? ' · simulations run in a sandbox and cannot access your notes or storage' : ''}
             </p>
           </motion.div>

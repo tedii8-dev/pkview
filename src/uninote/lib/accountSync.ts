@@ -24,7 +24,7 @@ export function createAccountSync(deps: Dependencies) {
   // conflicts: treating them as such produced a false "newer cloud version"
   // warning on every newly created note and left a stale conflict backup.
   const canonical = (value: any): string => {
-    const { isLocalOnly: _localOnly, isImported: _imported, restoreRequested: _restoreRequested, ...item } = value || {};
+    const { isLocalOnly: _localOnly, isImported: _imported, restoreRequested: _restoreRequested, permanentDeleteRequested: _permanentDeleteRequested, ...item } = value || {};
     const normalize = (entry: any, key = ''): any => {
       if (Array.isArray(entry)) return entry.map(child => normalize(child));
       if (entry && typeof entry === 'object') {
