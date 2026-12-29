@@ -92,13 +92,13 @@
 :root, [data-theme="midnight"] {
   color-scheme: dark;
   --on-accent: #07111b;
-  --bg-main: #131314;
-  --bg-surface: #1e1f20;
-  --bg-hover: #28292a;
+  --bg-main: #0e0f12;
+  --bg-surface: #16181b;
+  --bg-hover: #1f2126;
   --text-main: #e3e3e3;
   --text-muted: #c4c7c5;
   --text-dim: #9aa0a6;
-  --border-subtle: #3c4043;
+  --border-subtle: #33363c;
   --accent-blue: #8ab4f8;
   --accent: #8ab4f8;
   --accent-glow: rgba(138, 180, 248, 0.28);

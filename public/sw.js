@@ -1,12 +1,16 @@
 /* Pk-Note offline shell. Notes/images remain in IndexedDB; this caches only
  * same-origin application code and static assets. */
 const CACHE_PREFIX = 'pk-note-shell-';
-const CACHE = `${CACHE_PREFIX}v4`;
+const CACHE = `${CACHE_PREFIX}v5`;
 const ROOT = '/';
 const ROOT_URL = new URL(ROOT, self.location.origin).href;
 const PRECACHE_ASSETS = [
   '/manifest.webmanifest',
   '/icon.svg', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png',
+  // The offline simulation compiler: without these, bundled projects could
+  // not open on a fresh offline load even though the notes themselves were fine.
+  '/pk-project-vendor.js', '/pk-project-vendor-manifest.json', '/pk-tailwind-browser.js',
+  '/prompts/DiagramC.pdf', '/prompts/Simulation.pdf',
   '/fonts/JetBrainsMono-Bold.woff2', '/fonts/JetBrainsMono-Medium.woff2', '/fonts/JetBrainsMono-Regular.woff2',
   '/fonts/Lexend-Bold.woff2', '/fonts/Lexend-Medium.woff2', '/fonts/Lexend-Regular.woff2', '/fonts/Lexend-SemiBold.woff2',
   '/fonts/Lora-Bold.woff2', '/fonts/Lora-Italic.woff2', '/fonts/Lora-Medium.woff2', '/fonts/Lora-Regular.woff2', '/fonts/Lora-SemiBold.woff2',
@@ -17,6 +21,9 @@ const sameOrigin = url => url.origin === self.location.origin;
 const staticAsset = url => sameOrigin(url) && (
   url.pathname.startsWith('/_next/static/')
   || url.pathname.startsWith('/fonts/')
+  || url.pathname.startsWith('/pk-project-vendor')
+  || url.pathname === '/pk-tailwind-browser.js'
+  || url.pathname.startsWith('/prompts/')
   || /\.(?:png|svg|ico|woff2?)$/i.test(url.pathname)
 );
 const requestFor = value => new Request(new URL(value, self.location.origin).href, { cache: 'no-store' });

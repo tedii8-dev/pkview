@@ -19,7 +19,7 @@ describe('midnight (Deep Blue) theme registration', () => {
     const midnight = THEMES.find(t => t.id === 'midnight');
     expect(midnight).toBeTruthy();
     expect(midnight?.accent).toBe('#8ab4f8');
-    expect(midnight?.color).toBe('#131314');
+    expect(midnight?.color).toBe('#0e0f12');
     expect(midnight?.mode).toBe('dark');
     expect(DEFAULT_THEME).toBe('midnight');
   });
@@ -72,9 +72,9 @@ describe('one-time default migration', () => {
 describe('CSS wiring', () => {
   it('globals.css defines :root + [data-theme="midnight"] with the OG variables', () => {
     const css: string = readFileSync(process.cwd() + '/src/app/globals.css', 'utf8');
-    expect(css).toMatch(/:root,\s*\[data-theme="midnight"\]\s*\{[^}]*--bg-main:\s*#131314/);
+    expect(css).toMatch(/:root,\s*\[data-theme="midnight"\]\s*\{[^}]*--bg-main:\s*#0e0f12/);
     expect(css).toMatch(/\[data-theme="midnight"\]\s*\{[^}]*--accent:\s*#8ab4f8/);
-    expect(css).toMatch(/\[data-theme="midnight"\]\s*\{[^}]*--bg-surface:\s*#1e1f20/);
+    expect(css).toMatch(/\[data-theme="midnight"\]\s*\{[^}]*--bg-surface:\s*#16181b/);
     // silver theme still defined after the midnight :root block (cascade-safe)
     expect(css).toMatch(/\[data-theme="dark"\]\s*\{[^}]*--bg-main:\s*#0c0c0e/);
     // blue ambient body glow for midnight

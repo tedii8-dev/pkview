@@ -4,6 +4,13 @@
  * This runs at development/build time, never inside an uploaded project. The
  * output is a static asset fetched by Pk-Note and embedded into the sandboxed
  * simulation; no archive configuration or package script is executed.
+ *
+ * The vendor bundle includes React and a curated set of three.js example
+ * modules (controls, loaders, postprocessing, environments) because those are
+ * the imports uploaded simulations most commonly rely on. Specifiers outside
+ * this runtime are not a hard failure any more: the bundler inserts a stub
+ * module whose only job is to raise a descriptive in-page error when the
+ * missing package is actually touched.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +31,39 @@ const root = process.cwd();
 const outputDir = path.join(root, 'public');
 fs.mkdirSync(outputDir, { recursive: true });
 
+/** Commonly imported three.js example modules, bundled into the offline runtime. */
+const ADDONS = [
+  ['OrbitControls', 'three/examples/jsm/controls/OrbitControls.js'],
+  ['MapControls', 'three/examples/jsm/controls/MapControls.js'],
+  ['TrackballControls', 'three/examples/jsm/controls/TrackballControls.js'],
+  ['PointerLockControls', 'three/examples/jsm/controls/PointerLockControls.js'],
+  ['FirstPersonControls', 'three/examples/jsm/controls/FirstPersonControls.js'],
+  ['TransformControls', 'three/examples/jsm/controls/TransformControls.js'],
+  ['DragControls', 'three/examples/jsm/controls/DragControls.js'],
+  ['FlyControls', 'three/examples/jsm/controls/FlyControls.js'],
+  ['RoomEnvironment', 'three/examples/jsm/environments/RoomEnvironment.js'],
+  ['GLTFLoader', 'three/examples/jsm/loaders/GLTFLoader.js'],
+  ['OBJLoader', 'three/examples/jsm/loaders/OBJLoader.js'],
+  ['STLLoader', 'three/examples/jsm/loaders/STLLoader.js'],
+  ['SVGLoader', 'three/examples/jsm/loaders/SVGLoader.js'],
+  ['PLYLoader', 'three/examples/jsm/loaders/PLYLoader.js'],
+  ['FontLoader', 'three/examples/jsm/loaders/FontLoader.js'],
+  ['DRACOLoader', 'three/examples/jsm/loaders/DRACOLoader.js'],
+  ['TextGeometry', 'three/examples/jsm/geometries/TextGeometry.js'],
+  ['RoundedBoxGeometry', 'three/examples/jsm/geometries/RoundedBoxGeometry.js'],
+  ['ParametricGeometry', 'three/examples/jsm/geometries/ParametricGeometry.js'],
+  ['BufferGeometryUtils', 'three/examples/jsm/utils/BufferGeometryUtils.js'],
+  ['EffectComposer', 'three/examples/jsm/postprocessing/EffectComposer.js'],
+  ['RenderPass', 'three/examples/jsm/postprocessing/RenderPass.js'],
+  ['ShaderPass', 'three/examples/jsm/postprocessing/ShaderPass.js'],
+  ['UnrealBloomPass', 'three/examples/jsm/postprocessing/UnrealBloomPass.js'],
+  ['OutputPass', 'three/examples/jsm/postprocessing/OutputPass.js'],
+  ['Sky', 'three/examples/jsm/objects/Sky.js'],
+  ['Water', 'three/examples/jsm/objects/Water.js'],
+  ['StatsModule', 'three/examples/jsm/libs/stats.module.js'],
+];
+
+const importLines = ADDONS.map(([namespace, specifier]) => `import * as ${namespace} from '${specifier}';`).join('\n');
 const entry = `
 import * as React from 'react';
 import * as ReactDOMClient from 'react-dom/client';
@@ -33,8 +73,8 @@ import * as JSXDevRuntime from 'react/jsx-dev-runtime';
 import * as clsx from 'clsx';
 import * as tailwindMerge from 'tailwind-merge';
 import * as THREE from 'three';
-import * as OrbitControls from 'three/examples/jsm/controls/OrbitControls.js';
-export { React, ReactDOMClient, ReactDOM, JSXRuntime, JSXDevRuntime, clsx, tailwindMerge, THREE, OrbitControls };
+${importLines}
+export { React, ReactDOMClient, ReactDOM, JSXRuntime, JSXDevRuntime, clsx, tailwindMerge, THREE, ${ADDONS.map(([namespace]) => namespace).join(', ')} };
 `;
 
 const result = await esbuild.build({
@@ -60,9 +100,15 @@ const definitions = [
   ['clsx', 'clsx', clsx],
   ['tailwind-merge', 'tailwindMerge', tailwindMerge],
   ['three', 'THREE', THREE],
-  ['three/examples/jsm/controls/OrbitControls.js', 'OrbitControls', OrbitControls],
-  ['three/addons/controls/OrbitControls.js', 'OrbitControls', OrbitControls],
 ];
+for (const [namespace, specifier] of ADDONS) {
+  const module = await import(specifier);
+  // Every addon is reachable both via its examples path and the three/addons
+  // alias, so uploaded code never has to know the difference.
+  definitions.push([specifier, namespace, module]);
+  definitions.push([specifier.replace(/^three\/examples\/jsm\//, 'three/addons/'), namespace, module]);
+}
+
 const modules = Object.fromEntries(definitions.map(([specifier, namespace, value]) => [specifier, {
   namespace,
   exports: Object.keys(value).filter(name => name !== 'default' && /^[A-Za-z_$][\w$]*$/.test(name)).sort(),
@@ -72,4 +118,4 @@ const manifest = { version: 1, shared: 'pk-vendor-shared', modules };
 fs.writeFileSync(path.join(outputDir, 'pk-project-vendor.js'), vendorCode + '\n');
 fs.writeFileSync(path.join(outputDir, 'pk-project-vendor-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 fs.copyFileSync(require.resolve('@tailwindcss/browser'), path.join(outputDir, 'pk-tailwind-browser.js'));
-console.log(`Generated Pk-Note project runtime (${Buffer.byteLength(vendorCode)} bytes vendor bundle).`);
+console.log(`Generated Pk-Note project runtime (${Buffer.byteLength(vendorCode)} bytes vendor bundle, ${Object.keys(modules).length} module specifiers).`);

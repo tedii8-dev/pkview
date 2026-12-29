@@ -125,6 +125,106 @@ function wrapperForModule(runtime: ProjectRuntime, specifier: string): string {
   return source;
 }
 
+const NODE_BUILTINS = /^(?:node:)?(?:assert|async_hooks|buffer|child_process|cluster|console|constants|crypto|dgram|diagnostics_channel|dns|domain|events|fs|http|https|inspector|module|net|os|path|perf_hooks|process|punycode|querystring|readline|repl|stream|string_decoder|sys|timers|tls|trace_events|tty|url|util|v8|vm|wasi|worker_threads|zlib)$/i;
+
+/** Uploaded projects use three/addons/*, node_modules/* prefixes and query suffixes interchangeably. */
+function normalizeBareSpecifier(raw: string): string {
+  let value = stripUrlSuffix(raw).trim();
+  value = value.replace(/^node_modules\//i, '');
+  const addon = value.match(/^three\/addons\/(.+)$/i);
+  if (addon) value = `three/examples/jsm/${addon[1]}`;
+  return value;
+}
+
+interface BareImportSummary { names: Set<string> }
+
+/**
+ * Collect which names, namespace aliases and default bindings uploaded code
+ * pulls from bare specifiers, so a stub module can export exactly the names
+ * the project imports. Type-only imports are skipped (Sucrase removes them).
+ */
+function scanBareImports(sources: string[]): Map<string, BareImportSummary> {
+  const summaries = new Map<string, BareImportSummary>();
+  const summaryFor = (specifier: string): BareImportSummary => {
+    let summary = summaries.get(specifier);
+    if (!summary) { summary = { names: new Set() }; summaries.set(specifier, summary); }
+    return summary;
+  };
+  const joined = sources.filter(Boolean).join('\n');
+  const addClause = (clause: string, specifier: string) => {
+    const summary = summaryFor(specifier);
+    const braces = clause.match(/\{([\s\S]*?)\}/);
+    if (braces) {
+      for (const part of braces[1].split(',')) {
+        const entry = part.trim();
+        if (!entry || /^type\s/.test(entry)) continue;
+        const name = entry.split(/\s+as\s+/)[0].trim();
+        if (/^[A-Za-z_$][\w$]*$/.test(name)) summary.names.add(name);
+      }
+    }
+    if (!braces && clause.trim()) summary.names.add('default');
+  };
+  for (const match of joined.matchAll(/(?:^|[^\w.$])import\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) summaryFor(normalizeBareSpecifier(match[1]));
+  for (const match of joined.matchAll(/(?:^|[^\w.$])import\s*['"]([^'"]+)['"]/g)) summaryFor(normalizeBareSpecifier(match[1]));
+  for (const match of joined.matchAll(/(?:^|[^\w.$])import\s+([^;]+?)\s+from\s*['"]([^'"]+)['"]/g)) {
+    if (/^type\s/.test(match[1].trim())) continue;
+    addClause(match[1].trim(), normalizeBareSpecifier(match[2]));
+  }
+  for (const match of joined.matchAll(/(?:^|[^\w.$])export\s+([^;]+?)\s+from\s*['"]([^'"]+)['"]/g)) {
+    if (match[1].trim() === '*') { summaryFor(normalizeBareSpecifier(match[2])); continue; }
+    addClause(match[1].trim(), normalizeBareSpecifier(match[2]));
+  }
+  // A namespace import binds every future member access, so scan the source
+  // for `alias.member` reads and export exactly those members from the stub.
+  for (const match of joined.matchAll(/(?:^|[^\w.$])import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s*['"]([^'"]+)['"]/g)) {
+    const specifier = normalizeBareSpecifier(match[2]);
+    const summary = summaryFor(specifier);
+    const escaped = match[1].replace(/\$/g, '\\$');
+    for (const member of joined.matchAll(new RegExp(`(?:^|[^\\w$.])${escaped}\\s*(?:\\?\\.)?\\.(\\w+)`, 'g'))) {
+      if (/^[A-Za-z_$][\w$]*$/.test(member[1])) summary.names.add(member[1]);
+    }
+  }
+  return summaries;
+}
+
+/**
+ * A module outside the offline runtime no longer refuses the whole project:
+ * it exports the names the project imports, and each of them raises a clear
+ * in-page error only when actually touched (called, constructed or read).
+ */
+function unsupportedModuleSource(specifier: string, summaries: Map<string, BareImportSummary>): string {
+  const summary = summaries.get(normalizeBareSpecifier(specifier)) || summaries.get(specifier);
+  const isNodeBuiltin = NODE_BUILTINS.test(specifier);
+  const reason = isNodeBuiltin
+    ? `Node.js built-in "${specifier}" is not available inside the browser sandbox.`
+    : `Pk-Note's offline simulation runtime does not include the package "${specifier}".`;
+  const advice = isNodeBuiltin ? '' : ' Everything else in this simulation still runs.';
+  const names = [...(summary?.names || [])].filter(name => name !== 'default' && /^[A-Za-z_$][\w$]*$/.test(name));
+  return [
+    `const __pkMissing = ${JSON.stringify(specifier)};`,
+    `const __pkMessage = ${JSON.stringify(`${reason}${advice}`)};`,
+    `const __pkFail = (prop) => { throw new Error(__pkMessage + (prop === undefined ? '' : ' (accessed: ' + String(prop) + ')')); };`,
+    'const __pkStub = new Proxy(function __pkUnsupported() { __pkFail(); }, {',
+    '  get: (_target, prop) => {',
+    '    if (prop === "toString" || prop === Symbol.toPrimitive || prop === Symbol.toStringTag) return () => __pkMissing;',
+    '    __pkFail(prop);',
+    '  },',
+    '  apply: () => __pkFail(),',
+    '});',
+    'export default __pkStub;',
+    ...names.map(name => `export const ${name} = __pkStub;`),
+  ].join('\n') + '\n';
+}
+
+function applyTsconfigAlias(source: string, alias: { find: string; replacement: string }): string | null {
+  if (alias.find === source) return alias.replacement;
+  if (alias.find.endsWith('/*') && source.startsWith(alias.find.slice(0, -1))) {
+    const rest = source.slice(alias.find.length - 1);
+    return alias.replacement.includes('*') ? alias.replacement.replace(/\*/g, rest) : alias.replacement + rest;
+  }
+  return null;
+}
+
 function makeAssetPrelude(
   assetMap: Record<string, { mime: string; text?: string; dataUrl?: string }>,
   assetAliases: Record<string, string> = {},
@@ -192,6 +292,26 @@ async function compileProject(
     if (ext === 'svg' || !TEXT_EXTENSIONS.has(ext)) dataCache.set(file.path, await toDataUrl(file.blob, mimeFor(file.path, file.blob)));
   }
 
+  // tsconfig "paths" are data: parse (never execute) them so uploads that use
+  // Vite-style aliases like '@/components/Foo' or '@lib/*' resolve offline.
+  const tsconfigAliases: { find: string; replacement: string }[] = [];
+  if (byPath.has('tsconfig.json')) {
+    try {
+      const parsed = JSON.parse((textCache.get('tsconfig.json') || '')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|\s)\/\/.*$/gm, '$1'));
+      const options = parsed?.compilerOptions || {};
+      const base = typeof options.baseUrl === 'string' ? normalizePath(options.baseUrl, true) || '' : '';
+      const paths = options.paths && typeof options.paths === 'object' ? options.paths : {};
+      for (const [key, values] of Object.entries(paths)) {
+        const first = Array.isArray(values) && values.length && typeof values[0] === 'string' ? values[0] : null;
+        const target = first === null ? null : normalizePath(`${base ? `${base}/` : ''}${first}`, true);
+        if (target) tsconfigAliases.push({ find: key, replacement: target });
+      }
+      if (base) tsconfigAliases.push({ find: '*', replacement: base });
+    } catch { /* A malformed tsconfig is data, never a reason to refuse the project. */ }
+  }
+
   const usedCss = new Set<string>();
   const diagnostics: ScriptDiagnostic[] = [];
   const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)];
@@ -215,6 +335,11 @@ async function compileProject(
   }
   if (!entrySource.trim()) throw new Error('This project has no browser entry script. Include an index.html with a module script or src/main.tsx.');
 
+  const bareImports = scanBareImports([entrySource, ...[...byPath.values()]
+    .filter(file => SCRIPT_EXTENSIONS.has(extensionOf(file.path)))
+    .map(file => textCache.get(file.path) || '')]);
+  const unsupportedReported = new Set<string>();
+
   const entryId = '\0pk-project-entry';
   const sharedId = '\0pk-project-vendor-shared';
   const plugin: any = {
@@ -222,28 +347,51 @@ async function compileProject(
     resolveId(source: string, importer?: string) {
       if (source === 'entry') return entryId;
       if (source === runtime.manifest.shared) return sharedId;
-      if (runtime.manifest.modules[source]) return `\0pk-project-vendor:${source}`;
-      if (source.startsWith('@/')) {
-        const resolved = resolveFile(byPath, `src/${source.slice(2)}`);
-        if (resolved) return `file:${resolved}`;
-      }
       if (source.startsWith('.') || source.startsWith('/')) {
-        const importerPath = importer?.startsWith('file:') ? importer.slice(5) : importer === entryId ? '' : '';
+        const importerPath = importer?.startsWith('file:') ? importer.slice(5) : '';
         const base = source.startsWith('/')
           ? normalizePath(source, true)
           : joinPath(dirname(importerPath), stripUrlSuffix(source));
         const resolved = base ? resolveFile(byPath, base) : null;
         if (resolved) return `file:${resolved}`;
+        // A relative import that matches no project file is a real defect in
+        // the upload; keep failing loudly for it.
+        throw new Error(`Cannot resolve "${source}" from ${importer || 'the project entry'}.`);
       }
-      if (!source.startsWith('.') && !source.startsWith('/') && !source.startsWith('@/')) {
-        throw new Error(`Unsupported package "${source}". Pk-Note can bundle the included React/Three utilities, but this package is not in its offline runtime. Use a self-contained HTML simulation or add the package to the project runtime.`);
+      // Bare specifier: normalise the alias forms uploaded projects use, then
+      // resolve through the offline runtime, tsconfig paths, or the src/ shortcut.
+      const normalized = normalizeBareSpecifier(source);
+      for (const candidate of [source, normalized]) {
+        if (runtime.manifest.modules[candidate]) return `\0pk-project-vendor:${candidate}`;
       }
-      throw new Error(`Cannot resolve "${source}" from ${importer || 'the project entry'}.`);
+      for (const alias of tsconfigAliases) {
+        const mapped = applyTsconfigAlias(source, alias);
+        if (!mapped) continue;
+        const resolved = resolveFile(byPath, mapped);
+        if (resolved) return `file:${resolved}`;
+      }
+      if (source.startsWith('@/')) {
+        const resolved = resolveFile(byPath, `src/${source.slice(2)}`);
+        if (resolved) return `file:${resolved}`;
+      }
+      // Unknown package: still bundle the project. The stub raises a clear
+      // in-page error only if the missing package is actually touched, so one
+      // exotic import can no longer refuse the whole simulation.
+      if (!unsupportedReported.has(normalized)) {
+        unsupportedReported.add(normalized);
+        diagnostics.push({
+          message: NODE_BUILTINS.test(normalized)
+            ? `"${source}" is a Node.js built-in; browser simulations cannot use it directly. The rest of the project still runs.`
+            : `Package "${source}" is not in Pk-Note's offline simulation runtime — that part will show an in-page error until the package is bundled. Everything else still runs.`,
+        });
+      }
+      return `\0pk-project-unsupported:${source}`;
     },
     async load(id: string) {
       if (id === entryId) return entrySource;
       if (id === sharedId) return runtime.vendorCode;
       if (id.startsWith('\0pk-project-vendor:')) return wrapperForModule(runtime, id.slice('\0pk-project-vendor:'.length));
+      if (id.startsWith('\0pk-project-unsupported:')) return unsupportedModuleSource(id.slice('\0pk-project-unsupported:'.length), bareImports);
       if (!id.startsWith('file:')) throw new Error(`Unknown project module ${id}`);
       const path = id.slice(5);
       const file = byPath.get(path);
