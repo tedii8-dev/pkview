@@ -1,7 +1,7 @@
 /* Pk-Note offline shell. Notes/images remain in IndexedDB; this caches only
  * same-origin application code and static assets. */
 const CACHE_PREFIX = 'pk-note-shell-';
-const CACHE = `${CACHE_PREFIX}v5`;
+const CACHE = `${CACHE_PREFIX}v6`;
 const ROOT = '/';
 const ROOT_URL = new URL(ROOT, self.location.origin).href;
 const PRECACHE_ASSETS = [

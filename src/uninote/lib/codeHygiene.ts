@@ -127,14 +127,27 @@ const canCompile = (): boolean => {
   return evalSupported;
 };
 
+/**
+ * Upper bound for non-module syntax verification. Bundled simulation output
+ * (vendor runtime + transpiled project code) is megabytes; `new Function`
+ * parsing that on the main thread pins phones for seconds — and the browser's
+ * own module parser reports those errors inside the iframe anyway. Chat-repair
+ * targets pasted snippets, never compiler output.
+ */
+const MAX_SYNTAX_CHECK_BYTES = 300_000;
+
 /** Compile-only syntax check; never runs the code. */
 export function checkJsSyntax(source: string): ScriptDiagnostic | null {
   if (!canCompile()) return null;
   const code = String(source || '');
   if (!code.trim()) return null;
+  if (code.length > MAX_SYNTAX_CHECK_BYTES) return null;
   // ES module import/export declarations cannot be parsed by new Function;
   // the browser's own module parser will report those inside the iframe.
   if (/(?:^|\n)\s*(?:import|export)\s/.test(code)) return null;
+  // `import.meta` is only legal in modules for the same reason; bundled ESM
+  // chunks routinely carry it while keeping every import on one line.
+  if (/\bimport\s*\.\s*meta\b/.test(code)) return null;
   try {
     new Function(code);
     return null;
@@ -147,7 +160,9 @@ export function checkJsSyntax(source: string): ScriptDiagnostic | null {
 
 function locateSyntaxErrorLine(code: string, originalMessage: string): number | undefined {
   const lines = code.split('\n');
-  if (lines.length > 800) return undefined;
+  // Each attempt re-parses a growing prefix; beyond this budget the combined
+  // parse cost outweighs the value of a line number (especially on phones).
+  if (lines.length > 250) return undefined;
   for (let i = 1; i <= lines.length; i++) {
     try { new Function(lines.slice(0, i).join('\n')); }
     catch (error) {
@@ -282,10 +297,19 @@ function repairScriptSource(source: string, syntaxCheck = true): { text: string;
     return { text: normalizePastedCode(cleaned), repaired: normalizePastedCode(cleaned) !== source, diagnostics: [] };
   }
   let best = cleaned;
+  // Compiler output (bundled chunks, minified libraries) never benefits from
+  // chat-repair heuristics; parsing megabytes across dozens of candidates once
+  // froze the whole app for minutes. Huge scripts go straight to the iframe,
+  // where the browser's own module parser reports any real problem.
+  if (best.length > MAX_SYNTAX_CHECK_BYTES) {
+    return { text: best, repaired: best !== source, diagnostics: [] };
+  }
   const initial = checkJsSyntax(best);
   let diagnostics = initial ? [initial] : [];
 
   if (initial) {
+    // The candidate repairs below run only when the source fails to parse —
+    // an already-valid script skips every one of them.
     const smartQuotes = (value: string) => value.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
     // Tolerant, low-risk repairs first: trailing spaces, chat prompt prefixes,
     // zero-width characters and trailing commas are common copy mistakes.
@@ -326,6 +350,10 @@ export function inspectVisualScripts(html: string): VisualHygieneResult {
   const diagnostics: ScriptDiagnostic[] = [];
   const cleanHtml = String(html || '').replace(SCRIPT_BLOCK_RE, (full, open: string, attrs: string, body: string, close: string) => {
     if (/\bsrc\s*=/i.test(attrs)) return full;
+    // Megabyte-scale scripts (bundled chunks, minified runtimes) are compiler
+    // output, not chat pastes: repairing them cannot help and verifying them
+    // with `new Function` once froze the app for minutes. Pass them through.
+    if (body.length > MAX_SYNTAX_CHECK_BYTES) return full;
     const result = repairScriptSource(body);
     if (result.repaired) repaired = true;
     result.diagnostics.forEach(d => diagnostics.push({ ...d, message: d.message }));

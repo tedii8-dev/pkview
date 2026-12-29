@@ -15,6 +15,8 @@ const attributes = [
   'style', 'class', 'title', 'href', 'src', 'alt', 'width', 'height', 'loading',
   'colspan', 'rowspan', 'start', 'type', 'aria-label',
   'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size', 'data-visual-id', 'data-visual-kind',
+  // Deferred simulation source (inline sims boot only when the user taps Run).
+  'data-src',
   'viewBox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap',
   'stroke-linejoin', 'd', 'cx', 'cy', 'r', 'xmlns', 'allowfullscreen',
 ];
@@ -37,6 +39,16 @@ const ALLOWED_DATA_ATTRS = new Set([
 ]);
 
 DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+  // Deferred simulation source: the exact same ownership gate as src, so a
+  // lazy visual iframe can only ever point at the app-minted URL for its own
+  // visual ID. Everything else about it stays stripped.
+  if (data.attrName === 'data-src') {
+    const lazyVisualId = node.nodeName === 'IFRAME' ? (node.getAttribute('data-visual-id') || '').toLowerCase() : '';
+    data.keepAttr = node.nodeName === 'IFRAME' && isVisualId(lazyVisualId)
+      && /^blob:[a-z][a-z\d+.-]*:[^\s"']+$/i.test(data.attrValue)
+      && getLocalVisualMeta(lazyVisualId)?.url === data.attrValue;
+    return;
+  }
   // Explicit data-* allowlist: ALLOW_DATA_ATTR:false with a custom
   // ALLOWED_URI_REGEXP drops validated data-video-id, so enforce the narrow
   // allowlist here instead and keep every media attribute intact.
@@ -96,8 +108,11 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   // VS visuals: a same-origin blob document in an opaque-origin sandbox.
   // allow-scripts WITHOUT allow-same-origin: the simulation can run, draw and
   // interact, but cannot read the note, storage, cookies or parent page.
+  // Inline simulations boot lazily, so the URL may still sit in data-src with
+  // src empty until the user taps Run; the same strict gate applies to it.
   const visualId = frame.getAttribute('data-visual-id') || '';
-  if (isVisualId(visualId) && getLocalVisualMeta(visualId.toLowerCase())?.url === src) {
+  const visualUrl = frame.getAttribute('src') || frame.getAttribute('data-src') || '';
+  if (isVisualId(visualId) && getLocalVisualMeta(visualId.toLowerCase())?.url === visualUrl) {
     frame.setAttribute('sandbox', 'allow-scripts');
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.removeAttribute('loading');

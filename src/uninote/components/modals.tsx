@@ -838,9 +838,10 @@ import {
 } from '../lib/visualMarker';
 import { cleanVisualSource, isZipBlob } from '../lib/codeHygiene';
 import {
-  bundleVisualFolder, bundleVisualZip, filesFromDataTransfer, looksLikeVisualFolder,
+  filesFromDataTransfer, looksLikeVisualFolder,
   type BundleFile,
 } from '../lib/visualBundle';
+import { bundleVisualFolderAsync, bundleVisualZipAsync } from '../lib/visualBundleClient';
 import { isZenCardsDeckZip } from '../lib/deckImport';
 
 export type VisualInsertResult =
@@ -965,7 +966,7 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
         return;
       }
       if (selectedFolder) {
-        const prepared = await bundleVisualFolder(selectedFolder, title.trim() || undefined);
+        const prepared = await bundleVisualFolderAsync(selectedFolder, title.trim() || undefined);
         const id = await registerPreparedVisual(prepared, `${title.trim() || 'simulation'}/index.html`);
         await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
         return;
@@ -977,7 +978,7 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
           if (await onImportZip(selectedFile)) { onClose(); return; }
           throw new Error('The card deck could not be imported. Check its card image paths and try again.');
         }
-        const prepared = await bundleVisualZip(selectedFile, title.trim() || undefined);
+        const prepared = await bundleVisualZipAsync(selectedFile, title.trim() || undefined);
         const id = await registerPreparedVisual(prepared, selectedFile.name);
         await finish({ type: 'visual', id, kind: prepared.kind, title: prepared.title, align, size });
         return;

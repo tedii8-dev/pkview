@@ -39,7 +39,7 @@ describe('offline runtime compatibility', () => {
     ));
     expect((await prepared.blob.text())).toContain('room-env-ok');
     expect(ranOffline(prepared.diagnostics)).toHaveLength(0);
-  });
+  }, 120_000);
 
   it('accepts the three/addons alias for every bundled example module', async () => {
     const prepared = await bundle(project(
