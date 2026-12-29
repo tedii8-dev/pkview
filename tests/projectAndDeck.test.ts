@@ -51,12 +51,19 @@ describe('browser project bundling', () => {
     expect(html).toContain('img/a.png');
   });
 
-  it('fails explicitly for a package outside the offline runtime', async () => {
-    await expect(bundleVisualFolder([
+  it('bundles packages outside the offline runtime with a descriptive in-page error instead of refusing', async () => {
+    const prepared = await bundleVisualFolder([
       { path: 'index.html', blob: blob('<html><body><script type="module" src="./main.js"></script></body></html>', 'text/html') },
-      { path: 'main.js', blob: blob('import { x } from "not-in-the-runtime"; console.log(x);') },
+      { path: 'main.js', blob: blob('import { x } from "not-in-the-runtime"; console.log("project-ran"); setTimeout(() => x.y, 0);') },
       { path: 'package.json', blob: blob('{"dependencies":{"not-in-the-runtime":"1.0.0"}}') },
-    ], undefined, { runtime })).rejects.toThrow(/Unsupported package/);
+    ], undefined, { runtime });
+    const html = await prepared.blob.text();
+    // The project still bundles and runs; only the missing package itself
+    // raises a descriptive error inside the sandboxed frame.
+    expect(html).toContain('project-ran');
+    expect(html).toContain('not-in-the-runtime');
+    expect(html).toContain('does not include the package');
+    expect(prepared.diagnostics.some(d => d.message.includes('not-in-the-runtime'))).toBe(true);
   });
 
   it('keeps classic-script folders on the legacy inliner', async () => {

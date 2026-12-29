@@ -1,6 +1,6 @@
 export const THEMES = [
   { id: 'light', name: 'Light', desc: 'Clean bright workspace', mode: 'light', color: '#ffffff', accent: '#1a73e8' },
-  { id: 'midnight', name: 'Deep Blue', desc: 'Original deep blue · OG palette', mode: 'dark', color: '#131314', accent: '#8ab4f8' },
+  { id: 'midnight', name: 'Deep Blue', desc: 'Original deep blue · OG palette', mode: 'dark', color: '#0e0f12', accent: '#8ab4f8' },
   { id: 'dark', name: 'Dark × Silver', desc: 'Near-black, silver accent, white text', mode: 'dark', color: '#0c0c0e', accent: '#d9dce1' },
   { id: 'black', name: 'Full Dark', desc: 'True black · OLED', mode: 'dark', color: '#000000', accent: '#d9dce1' },
 ] as const;
