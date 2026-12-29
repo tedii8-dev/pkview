@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { HardDrive, ShieldCheck } from 'lucide-react';
+import { HardDrive, FolderSync, ShieldCheck } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getStorageStatus, type StorageStatus } from '../lib/localPersistence';
-import { getActiveFolderVault } from '../lib/folderVault';
+import { getActiveFolderVault, getSavedFolderVaultName } from '../lib/folderVault';
 
 export const formatBytes = (bytes: number) => {
   if (bytes < 1024) return `${bytes} B`;
@@ -26,6 +26,7 @@ function useStorageStatus() {
 export function StorageMeter({ noteBytes }: { noteBytes: number }) {
   const { status } = useStorageStatus();
   const folder = getActiveFolderVault();
+  const savedVaultName = !folder ? getSavedFolderVaultName() : null;
   const quota = status?.quota || 0;
   const usage = status?.usage || 0;
   const ratio = quota ? Math.min(1, usage / quota) : 0;
@@ -48,6 +49,12 @@ export function StorageMeter({ noteBytes }: { noteBytes: number }) {
         {folder ? <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400" /> : <HardDrive className="w-4 h-4 shrink-0" />}
         <span>{folder ? `Local folder vault: ${folder.name}. Notes, images and visuals are mirrored there.` : 'Browser storage is active. Open the user panel and choose Switch local Vault to select a device folder.'}</span>
       </div>
+      {!folder && savedVaultName && (
+        <div className="flex items-start gap-2 text-[11px] text-amber-400/90 leading-relaxed">
+          <FolderSync className="w-4 h-4 shrink-0" />
+          <span>Saved folder vault “{savedVaultName}” is not connected on this device. Your notes are safe in browser storage — open the user panel and choose Switch local Vault, then pick that folder again to reconnect mirroring.</span>
+        </div>
+      )}
     </div>
   );
 }

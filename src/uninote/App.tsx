@@ -14,7 +14,7 @@ import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPend
 import { parseContentIntoSegments, isMediaLine, replaceSegmentText, deleteSegment, updateMediaMarker, insertAtSelection, stepMediaSize } from './lib/sectionContent';
 export { parseContentIntoSegments } from './lib/sectionContent';
 export type { ContentSegment } from './lib/sectionContent';
-import { THEMES, normalizeTheme, type ThemeId } from './lib/themes';
+import { THEMES, DEFAULT_THEME, normalizeTheme, resolveInitialTheme, type ThemeId } from './lib/themes';
 import { extractYouTubeId } from './lib/youtube';
 export { extractYouTubeId } from './lib/youtube';
 import { renderContent, getMediaLayoutStyles } from './lib/renderContent';
@@ -132,9 +132,6 @@ export default function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [importWarning, setImportWarning] = useState<string | null>(null);
   const cloudWarning = React.useSyncExternalStore(subscribeCloudStatus, getCloudWarning, () => null);
-  const [isGuestMode, setIsGuestMode] = useState<boolean>(() => {
-    return localStorage.getItem('uninote_guest_mode') !== 'false';
-  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -143,9 +140,9 @@ export default function App() {
   const [currentTheme, setCurrentTheme] = useState<ThemeId>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('aetheria_settings') || '{}');
-      return normalizeTheme(saved.theme);
+      return resolveInitialTheme(saved.theme);
     } catch {
-      return 'dark';
+      return DEFAULT_THEME;
     }
   });
   const [isThemePickerOpen, setIsThemePickerOpen] = useState(false);
@@ -749,7 +746,6 @@ export default function App() {
       accountUidRef.current = currentUser?.uid || null;
       setUser(currentUser);
       setCloudWarning(null);
-      setIsGuestMode(!currentUser);
       setLoading(false);
       if (!initial) {
         selectedNoteRef.current = null;
@@ -816,7 +812,7 @@ export default function App() {
       }
     }, () => {
       if (accountUidRef.current === undefined) {
-        accountUidRef.current = null; setUser(null); setIsGuestMode(true);
+        accountUidRef.current = null; setUser(null);
         setAllFolders(loadGuestFolders()); setAllVaultNotes(loadGuestNotes().map(normalizeNote));
       }
       setError('Authentication could not initialize. Reload to retry; existing local data has not been changed.'); setLoading(false);
@@ -3861,18 +3857,18 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
           zoom: (typeof parsed?.zoom === 'number' && !isNaN(parsed.zoom) && parsed.zoom > 0) ? parsed.zoom : 100,
           fontFamily: normalizeReadingFont(parsed?.fontFamily),
           fontWeight: (typeof parsed?.fontWeight === 'number' && !isNaN(parsed.fontWeight)) ? parsed.fontWeight : 400,
-          theme: normalizeTheme(parsed?.theme)
+          theme: resolveInitialTheme(parsed?.theme)
         };
       }
     } catch {}
-    return { fontSize: 18, zoom: 100, fontFamily: 'google-sans', fontWeight: 400, theme: 'dark' };
+    return { fontSize: 18, zoom: 100, fontFamily: 'google-sans', fontWeight: 400, theme: DEFAULT_THEME };
   });
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     writeLocalValue('aetheria_settings', JSON.stringify(settings));
-    document.documentElement.setAttribute('data-theme', settings.theme || 'dark');
+    document.documentElement.setAttribute('data-theme', settings.theme || DEFAULT_THEME);
   }, [settings]);
 
   // Section Selector Helper
@@ -6323,7 +6319,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                         onClick={() => { setSettings({ ...settings, theme: t.id }); onThemeChange(t.id); }}
                         className={cn(
                           "p-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5",
-                          (settings.theme || 'dark') === t.id
+                          (settings.theme || DEFAULT_THEME) === t.id
                             ? "border-accent bg-accent/15 shadow-sm"
                             : "border-white/10 bg-white/5 hover:bg-white/10"
                         )}
@@ -6333,7 +6329,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                           style={{ backgroundColor: t.accent }}
                         />
                         <div className="min-w-0">
-                          <p className={cn("text-xs font-semibold truncate", (settings.theme || 'dark') === t.id ? "text-accent" : "text-text")}>
+                          <p className={cn("text-xs font-semibold truncate", (settings.theme || DEFAULT_THEME) === t.id ? "text-accent" : "text-text")}>
                             {t.name}
                           </p>
                           <p className="text-[10px] text-text/40 truncate">{t.desc}</p>
