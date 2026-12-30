@@ -36,6 +36,15 @@ describe('final cleanup regressions', () => {
     expect(output).toContain('MATHTOKENX0X MATHTOKENX1X');
   });
 
+  it('keeps live-looking YouTube, image and math syntax literal inside fences', () => {
+    const output = renderContent('```md\n[youtube](https://www.youtube.com/watch?v=dQw4w9WgXcQ)\n![alt](media_example.png)\n$$x$$\n```');
+    expect(output).not.toContain('youtube-nocookie');
+    expect(output).not.toContain('image-embed-wrapper');
+    expect(output).toContain('[youtube]');
+    expect(output).toContain('![alt]');
+    expect(output).toContain('$$x$$');
+  });
+
   it('rejects a foreign blob URL on a visual iframe', () => {
     const id = `visual_${'a'.repeat(64)}.html`;
     const output = sanitizeNoteHtml(`<iframe data-visual-id="${id}" src="blob:https://foreign.example/1234"></iframe>`);

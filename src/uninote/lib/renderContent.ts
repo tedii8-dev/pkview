@@ -52,6 +52,10 @@ export const renderContent = (text: string) => {
     const getPlaceholder = () => token('MATH', mathBlocks.length);
     const getYouTubePlaceholder = () => token('YOUTUBE', youtubeBlocks.length);
     const getImagePlaceholder = () => token('IMAGE', imageBlocks.length);
+    // Restore all extracted blocks in one pass. Replacing each placeholder with
+    // a separate full-string scan is quadratic for notes with many visuals.
+    const replaceTokens = (input: string, values: ReadonlyMap<string, string>) =>
+      input.replace(new RegExp(`${tokenPrefix}(?:MATH|YOUTUBE|IMAGE|VISUAL|FENCE)\\d+X`, 'g'), match => values.get(match) ?? match);
 
 
     // Fence-aware note: [pk-visual] markers shown inside ``` code fences are
@@ -103,7 +107,7 @@ export const renderContent = (text: string) => {
       const inner = !meta || !displayUrl
         ? loadingHtml
         : isSimulation
-          ? `<div class="visual-simulation-card rounded-2xl overflow-hidden bg-[#0c0c0e] shadow-2xl"><div class="visual-simulation-bar flex items-center gap-2 pl-3 pr-11 py-2 border-b border-white/15 bg-black/75"><span class="visual-simulation-sliver shrink-0" aria-hidden="true"></span><span class="text-[10px] font-bold uppercase tracking-widest text-white/90 shrink-0">Simulation</span><span class="text-xs text-white/60 truncate min-w-0 flex-1">${escapeAttribute(title)}</span><button type="button" class="visual-open-btn shrink-0 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/25 border border-white/20 text-[10px] font-bold uppercase tracking-wide text-white cursor-pointer" data-visual-id="${id}" data-media-type="visual" title="Open full-screen simulation viewer" aria-label="Open full-screen simulation viewer">Open</button></div><div class="visual-simulation-stage relative w-full" style="aspect-ratio: 16/10; min-height: 220px;"><iframe data-visual-id="${id}" data-src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-b-2xl pointer-events-auto border-0 block" style="display:none"></iframe><button type="button" class="visual-run-btn absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/85 hover:bg-black/70 transition-colors cursor-pointer text-white" data-visual-id="${id}" title="Run this simulation right here" aria-label="Run this simulation right here"><span class="w-12 h-12 rounded-full bg-white/10 border border-white/25 flex items-center justify-center text-lg leading-none" aria-hidden="true">▶</span><span class="text-xs font-semibold tracking-wide">Run simulation</span><span class="text-[10px] text-white/45 px-6 text-center leading-snug">Starts only when you open it, so heavy projects never slow Pk-Note down</span></button></div></div>`
+          ? `<div class="visual-simulation-card rounded-2xl overflow-hidden bg-[#0c0c0e]"><div class="visual-simulation-bar flex items-center gap-2 pl-3 pr-11 py-2 bg-black/75"><span class="visual-simulation-sliver shrink-0" aria-hidden="true"></span><span class="text-[10px] font-bold uppercase tracking-widest text-white/90 shrink-0">Simulation</span><span class="text-xs text-white/60 truncate min-w-0 flex-1">${escapeAttribute(title)}</span><button type="button" class="visual-open-btn shrink-0 px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/25 border border-white/20 text-[10px] font-bold uppercase tracking-wide text-white cursor-pointer" data-visual-id="${id}" data-media-type="visual" title="Open full-screen simulation viewer" aria-label="Open full-screen simulation viewer">Open</button></div><div class="visual-simulation-stage relative w-full" style="aspect-ratio: 16/10; min-height: 220px;"><iframe data-visual-id="${id}" data-src="${escapeAttribute(displayUrl)}" title="${escapeAttribute(title)}" frameborder="0" class="w-full h-full absolute inset-0 rounded-b-2xl pointer-events-auto border-0 block" style="display:none"></iframe><button type="button" class="visual-run-btn absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/85 hover:bg-black/70 transition-colors cursor-pointer text-white" data-visual-id="${id}" title="Run this simulation right here" aria-label="Run this simulation right here"><span class="w-12 h-12 rounded-full bg-white/10 border border-white/25 flex items-center justify-center text-lg leading-none" aria-hidden="true">▶</span><span class="text-xs font-semibold tracking-wide">Run simulation</span><span class="text-[10px] text-white/45 px-6 text-center leading-snug">Starts only when you open it, so heavy projects never slow Pk-Note down</span></button></div></div>`
           : `<img src="${escapeAttribute(displayUrl)}" alt="${escapeAttribute(title)}" class="w-full h-auto rounded-2xl shadow-xl border border-white/10 block" loading="lazy" />`;
       const aspectStyle = isSimulation || !meta || !displayUrl ? 'aspect-ratio: 16/10; min-height: 220px;' : '';
       const embedHtml = `<div class="media-embed-wrapper visual-embed-wrapper${isSimulation ? ' visual-simulation-wrapper' : ''} block relative rounded-2xl my-4" data-visual-id="${id}" data-visual-title="${escapeAttribute(title)}" data-raw-url="${id}" data-media-type="visual" data-visual-kind="${kind}" data-align="${align}" data-size="${size}" style="width: ${widthPercent}; max-width: 100%; min-width: ${minWidth}; margin-left: ${marginLeft}; margin-right: ${marginRight}; ${aspectStyle}">${inner}<button type="button" class="media-adjust-trigger group/gear pointer-events-auto absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/80 hover:bg-accent hover:text-black text-white/90 border border-white/20 backdrop-blur-md flex items-center justify-center shadow-xl z-30 transition-all cursor-pointer hover:scale-110 active:scale-95" data-visual-id="${id}" data-raw-url="${id}" data-media-type="visual" data-align="${align}" data-size="${size}" title="Adjust Visual Size & Alignment" aria-label="Adjust Visual Size & Alignment">${MEDIA_GEAR_ICON_HTML}</button></div>`;
@@ -112,10 +116,9 @@ export const renderContent = (text: string) => {
       return `\n\n${placeholder}\n\n`;
     });
 
-    // Restore fenced blocks (visual markers inside them stay literal).
-    fenceBlocks.forEach((block, i) => {
-      processedText = processedText.replace(token('FENCE', i), () => block);
-    });
+    // Keep fenced blocks parked while every other extractor runs. Restoring
+    // them too early would let YouTube/image/math extractors interpret literal
+    // examples inside the code fence as live note content.
 
     // Step 0: Extract YouTube video markers
     // Format A: [youtube](URL) optional @@align-size@@
@@ -214,6 +217,13 @@ export const renderContent = (text: string) => {
       return id;
     });
 
+    // Restore fenced source only after all live-content extractors have run.
+    // marked can then render the original code fence without reprocessing its
+    // contents as embeds or math.
+    processedText = replaceTokens(processedText, new Map(
+      fenceBlocks.map((block, i) => [token('FENCE', i), block] as const),
+    ));
+
     // Step 2: Run marked.parse() on the remaining text
     let html = marked.parse(processedText, { async: false }) as string;
 
@@ -224,31 +234,19 @@ export const renderContent = (text: string) => {
     // Strip stray alignment suffixes from prose only, preserving literal examples in math.
     html = html.replace(/\s*@@(?:left|center|right)[:-](?:small|medium|large|full)@@/gi, '');
 
-    // Step 3: Loop through placeholders and re-inject math strings
-    mathBlocks.forEach((rawMath, i) => {
-      html = html.replace(token('MATH', i), () => escapeAttribute(rawMath));
-    });
-
-    // Step 3.5: Re-inject YouTube embed wrappers
-    youtubeBlocks.forEach((embedHtml, i) => {
-      html = html.replace(token('YOUTUBE', i), () => embedHtml);
-    });
-
-    // Step 3.6: Re-inject Image wrappers
-    imageBlocks.forEach((imgHtml, i) => {
-      html = html.replace(token('IMAGE', i), () => imgHtml);
-    });
+    // Re-inject every extracted block in one pass, before sanitizing so the
+    // DOMPurify hook can vet each iframe (sandbox="allow-scripts" only).
+    const replacements = new Map<string, string>();
+    mathBlocks.forEach((rawMath, i) => replacements.set(token('MATH', i), escapeAttribute(rawMath)));
+    youtubeBlocks.forEach((embedHtml, i) => replacements.set(token('YOUTUBE', i), embedHtml));
+    imageBlocks.forEach((imgHtml, i) => replacements.set(token('IMAGE', i), imgHtml));
+    visualBlocks.forEach((embedHtml, i) => replacements.set(token('VISUAL', i), embedHtml));
+    html = replaceTokens(html, replacements);
 
     // Step 4: Hide leaked image references if any
     html = html.replace(/!\[Pasted Image\]\[img_\d+\]/g, '<span class="hidden-image-ref">$&</span>');
 
     // Step 5: Responsive Horizontal Tables
-
-    // Step 3.55 (moved): visual wrappers are re-injected BEFORE sanitizing so
-    // the DOMPurify hook can vet the iframe (sandbox="allow-scripts" only).
-    visualBlocks.forEach((embedHtml, i) => {
-      html = html.replace(token('VISUAL', i), () => embedHtml);
-    });
     const withVisuals = html.replace(/<table/g, '<div class="table-wrapper"><table').replace(/<\/table>/g, '</table></div>');
 
     return sanitizeNoteHtml(withVisuals);

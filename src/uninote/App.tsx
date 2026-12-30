@@ -6,11 +6,11 @@ import { backupHtml } from './lib/htmlExport';
 import { getPwaState, subscribePwa, installPwa, applyPwaUpdate } from './lib/pwa';
 import { getMediaReferences } from './lib/mediaPromotion';
 import { listTrash, addToTrash, removeFromTrash, takeFromTrash, isNoteDeleted, markNoteDeleted, type TrashEntry } from './lib/trash';
-import { authTransitionGuard } from './lib/cloudSync';
-import { getCloudWarning, subscribeCloudStatus, setCloudWarning } from './lib/cloudStatus';
+import { authTransitionGuard, hasConflictBackups } from './lib/cloudSync';
+import { getCloudWarning, subscribeCloudStatus, setCloudWarning, clearCloudWarning } from './lib/cloudStatus';
 import { readLocalValue } from './lib/localPersistence';
 import { useMediaRevision } from './hooks/useMediaRevision';
-import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPendingWrites, hasPendingLocalWrites } from './lib/localPersistence';
+import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPendingWrites, hasPendingLocalWrites, flush } from './lib/localPersistence';
 import { parseContentIntoSegments, isMediaLine, replaceSegmentText, deleteSegment, updateMediaMarker, insertAtSelection, stepMediaSize } from './lib/sectionContent';
 export { parseContentIntoSegments } from './lib/sectionContent';
 export type { ContentSegment } from './lib/sectionContent';
@@ -62,7 +62,7 @@ import JSZip from 'jszip';
 import TurndownService from 'turndown';
 import { getLocalMediaBlob, getAllLocalMediaBlobs, registerLocalImage, resolveLocalImage, sanitizeContentImages, getMediaCandidates, getPendingMediaWrites, subscribeMedia, compressImageFile, hydrateMedia } from './utils/mediaStore';
 import {
-  getActiveFolderVault, pickFolderVault, requestFolderDirectoryPicker,
+  getActiveFolderVault, getActiveFolderRoot, pickFolderVault, requestFolderDirectoryPicker, clearFolderVault, subscribeFolderVault,
   type FolderVaultSelection,
 } from './lib/folderVault';
 import { mirrorCurrentVaultToFolder, restoreFolderVaultData } from './lib/folderVaultSync';
@@ -110,6 +110,14 @@ const normalizeNote = (note: Partial<Note>): Note => {
   };
 };
 
+const hydrateNoteCollection = (notes: Note[]) => {
+  // One bounded hydration pass per store is much cheaper than starting a
+  // separate pass (and potentially duplicate cloud requests) for every section.
+  const content = notes.flatMap(note => note.sections.map(section => section.content)).join('\n');
+  void hydrateMedia(content).catch(() => undefined);
+  void hydrateVisuals(content).catch(() => undefined);
+};
+
 const readVisualForBackup = async (uid: string | undefined, visualId: string) => {
   const rec = await getLocalVisualRecord(visualId);
   if (rec) return { blob: rec.blob, kind: rec.kind, title: rec.title, mime: rec.mime, sourceKind: rec.sourceKind, filename: rec.filename, sourceText: rec.sourceText };
@@ -137,7 +145,13 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [folderVault, setFolderVault] = useState<FolderVaultSelection | null>(() => getActiveFolderVault());
+  const folderSwitchGenerationRef = useRef(0);
   const [isSwitchingFolder, setIsSwitchingFolder] = useState(false);
+  useEffect(() => {
+    const syncFolderVault = () => setFolderVault(getActiveFolderVault());
+    syncFolderVault();
+    return subscribeFolderVault(syncFolderVault);
+  }, []);
   const [currentTheme, setCurrentTheme] = useState<ThemeId>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('aetheria_settings') || '{}');
@@ -197,6 +211,17 @@ export default function App() {
     }
   });
   const [homeSearchQuery, setHomeSearchQuery] = useState<string>('');
+  // Keep the input immediate, but scan every note's full Markdown only after
+  // typing pauses. Clearing the field is immediate so recent notes return at once.
+  const [debouncedHomeSearchQuery, setDebouncedHomeSearchQuery] = useState(homeSearchQuery);
+  useEffect(() => {
+    if (!homeSearchQuery) {
+      setDebouncedHomeSearchQuery('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedHomeSearchQuery(homeSearchQuery), 150);
+    return () => clearTimeout(timer);
+  }, [homeSearchQuery]);
   const [selectedSearchQuery, setSelectedSearchQuery] = useState('');
   const [path, setPath] = useState<Folder[]>([]);
   const [currentParentId, setCurrentParentId] = useState<string | null>(() => {
@@ -268,10 +293,10 @@ export default function App() {
   }, [allFolders, homeSearchQuery]);
 
   const filteredSearchNotes = useMemo(() => {
-    if (!homeSearchQuery.trim()) return [];
-    const q = homeSearchQuery.toLowerCase();
+    if (!debouncedHomeSearchQuery.trim()) return [];
+    const q = debouncedHomeSearchQuery.toLowerCase();
     return allVaultNotes.filter(n => n.title.toLowerCase().includes(q) || n.sections.some(s => s.content.toLowerCase().includes(q)));
-  }, [allVaultNotes, homeSearchQuery]);
+  }, [allVaultNotes, debouncedHomeSearchQuery]);
 
   const homeSearchInputRef = useRef<HTMLInputElement>(null);
 
@@ -380,8 +405,8 @@ export default function App() {
     }
 
     try {
-      const allFolderData = await getAllFolders(uid);
-      const allNotes = (await getAllNotes(uid)).map(normalizeNote);
+      const [allFolderData, cloudNotes] = await Promise.all([getAllFolders(uid), getAllNotes(uid)]);
+      const allNotes = cloudNotes.map(normalizeNote);
       if (!isCurrent()) return;
       setAllFolders(allFolderData);
       setAllVaultNotes(allNotes);
@@ -396,10 +421,7 @@ export default function App() {
         if (!isCurrent()) return;
         const normalized = notes.map(normalizeNote);
         setAllVaultNotes(normalized);
-        for (const note of normalized) for (const section of note.sections) {
-          void hydrateMedia(section.content).catch(() => undefined);
-          void hydrateVisuals(section.content).catch(() => undefined);
-        }
+        hydrateNoteCollection(normalized);
         const open = selectedNoteRef.current;
         if (open) {
           const refreshed = normalized.find(n => n.id === open.id);
@@ -412,14 +434,12 @@ export default function App() {
       syncUnsubRef.current = () => { stopFolders(); stopNotes(); };
       // Repair/report pass: hydrate what exists locally or in the cloud, and
       // surface (never hide) references that resolve nowhere.
-      for (const note of allNotes) for (const section of note.sections) {
-        void hydrateMedia(section.content).catch(() => undefined);
-        void hydrateVisuals(section.content).catch(() => undefined);
-      }
+      hydrateNoteCollection(allNotes);
       void checkMediaHealth(uid, allNotes).then(health => {
         if (!isCurrent()) return;
-        if (health.missing.length) setCloudWarning(`${health.missing.length} image(s) or visual(s) in your notes could not be found in this browser or in your cloud backup. The notes and their layout are intact; re-insert those items to restore them.`);
-        else if (health.pending.length) setCloudWarning(`${health.pending.length} image/visual upload(s) are still pending. Use Retry cloud sync when connected.`);
+        if (health.missing.length) setCloudWarning(`${health.missing.length} image(s) or visual(s) in your notes could not be found in this browser or in your cloud backup. The notes and their layout are intact; re-insert those items to restore them.`, 'health');
+        else if (health.pending.length) setCloudWarning(`${health.pending.length} image/visual upload(s) are still pending. They will upload automatically when the connection returns.`, 'health');
+        else clearCloudWarning('health');
       }).catch(() => undefined);
       // Refresh a stale cached deep link only after flushing any intervening edit.
       const open = selectedNoteRef.current;
@@ -442,6 +462,20 @@ export default function App() {
       setAllVaultNotes(allUserNotes);
     }
   }, []);
+
+  const reconnectInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
+  const reconnectAccount = useCallback((uid: string): Promise<void> => {
+    const existing = reconnectInFlightRef.current;
+    if (existing?.uid === uid) return existing.promise;
+    const promise = retryAccountSync(uid)
+      .then(() => fetchItems(uid, parentIdRef.current))
+      .catch(() => undefined)
+      .finally(() => {
+        if (reconnectInFlightRef.current?.promise === promise) reconnectInFlightRef.current = null;
+      });
+    reconnectInFlightRef.current = { uid, promise };
+    return promise;
+  }, [fetchItems]);
 
   const handleRenameNote = async (noteId: string) => {
     const note = allVaultNotes.find(n => n.id === noteId) || notes.find(n => n.id === noteId);
@@ -621,25 +655,87 @@ export default function App() {
       showToast(`Could not switch to local folder: ${error?.message || String(error)}`, 'error');
       return;
     }
+    const generation = ++folderSwitchGenerationRef.current;
     setIsSwitchingFolder(true);
+    void (async () => {
+      let selection: FolderVaultSelection | null = null;
+      try {
+        editorFlushRef.current?.();
+        selection = await pickFolderVault(picker);
+        if (generation !== folderSwitchGenerationRef.current) return;
+        // Activation is already durable. Update the UI before scanning or
+        // mirroring files: a slow folder must not leave the old button/state
+        // on screen, and a mirror error must not look like a disconnect.
+        setFolderVault(selection);
+        setIsSwitchingFolder(false);
+        showToast(`Local folder vault connected: ${selection.name}. Mirroring your vault…`, 'success');
+        void (async () => {
+          try {
+            if (getActiveFolderRoot() !== selection!.root) return;
+            // Browser values still win conflicts; stale folder values are
+            // reconciled only after every current write has succeeded.
+            await restoreFolderVaultData();
+            if (getActiveFolderRoot() !== selection!.root) return;
+            await mirrorCurrentVaultToFolder();
+            if (getActiveFolderRoot() === selection!.root) {
+              showToast(`Local folder vault is up to date: ${selection!.name}.`, 'success');
+            }
+          } catch (error: any) {
+            // The folder is connected even if one mirror operation fails. Keep
+            // it visible and tell the user what remains to retry.
+            if (getActiveFolderRoot() === selection!.root) {
+              showToast(`Folder connected, but mirroring needs attention: ${error?.message || String(error)} Your browser copy is unchanged.`, 'error');
+            }
+          }
+        })();
+      } catch (error: any) {
+        if (generation === folderSwitchGenerationRef.current) {
+          setFolderVault(getActiveFolderVault());
+          if (error?.name !== 'AbortError') {
+            showToast(`Could not switch to local folder: ${error?.message || String(error)}`, 'error');
+          }
+        }
+      } finally {
+        if (generation === folderSwitchGenerationRef.current) setIsSwitchingFolder(false);
+      }
+    })();
+  };
+
+  // Disconnect the folder vault: forget the saved handle so nothing is
+  // mirrored to the device folder any more. The folder's files are never
+  // deleted, the browser vault keeps every value, and the same folder can
+  // be reconnected later with "Switch local Vault" (the vault identity is
+  // kept, so the reconnect guard accepts it).
+  const handleDisconnectFolderVault = () => {
+    if (!folderVault) return;
+    folderSwitchGenerationRef.current++;
+    const name = folderVault.name;
     void (async () => {
       try {
         editorFlushRef.current?.();
-        const selection = await pickFolderVault(picker);
-        // Load folder-only values first. Browser values still win conflicts,
-        // while stale folder values can then be reconciled by the mirror.
-        await restoreFolderVaultData();
-        await mirrorCurrentVaultToFolder();
-        setFolderVault(selection);
-        showToast(`Local folder vault active: ${selection.name}. Notes, images and visuals will be saved there.`, 'success');
-      } catch (error: any) {
-        if (error?.name !== 'AbortError') {
-          showToast(`Could not switch to local folder: ${error?.message || String(error)}`, 'error');
-        }
-      } finally {
-        setIsSwitchingFolder(false);
+        await flush();
+        await clearFolderVault();
+        setFolderVault(null);
+        showToast(`Local folder vault disconnected: ${name}. Your notes stay safe in browser storage — reconnect any time with Switch local Vault.`, 'success');
+      } catch {
+        showToast('Could not disconnect the folder vault. Your browser data is unchanged; try again.', 'error');
       }
     })();
+  };
+
+  const requestDisconnectFolderVault = () => {
+    if (!folderVault) return;
+    const name = folderVault.name;
+    setConfirmModal({
+      isOpen: true,
+      title: 'Disconnect folder vault?',
+      message: `Stop mirroring new changes to ${name}. Your browser vault and the files already in the folder will not be deleted. You can reconnect later with Switch local Vault.`,
+      confirmLabel: 'Disconnect',
+      cancelLabel: 'Keep connected',
+      variant: 'primary',
+      onConfirm: () => { setConfirmModal(null); handleDisconnectFolderVault(); },
+      onCancel: () => setConfirmModal(null),
+    });
   };
 
   useEffect(() => {
@@ -655,15 +751,29 @@ export default function App() {
   }, []);
   // Reconnecting after offline work should drain staged notes/folders/blobs
   // automatically, without forcing the user to find "Retry cloud sync".
+  // The `online` event is unreliable on flaky connections (it fires on
+  // captive-portal Wi-Fi and can be missed entirely), so a successful retry
+  // also refreshes the UI, and a slow poll keeps retrying while a warning is
+  // on screen — the banner clears itself the moment a read or write succeeds.
+  // Reconnect/refresh work is coalesced so overlapping events share one chain.
   useEffect(() => {
     const onOnline = () => {
       if (hasPendingLocalWrites()) retryPendingWrites();
       const uid = accountUidRef.current;
-      if (uid) void retryAccountSync(uid).catch(() => undefined);
+      if (uid) void reconnectAccount(uid);
     };
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
-  }, []);
+  }, [reconnectAccount]);
+  useEffect(() => {
+    if (!cloudWarning) return;
+    const timer = setInterval(() => {
+      const uid = accountUidRef.current;
+      if (!uid) return;
+      void reconnectAccount(uid);
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [cloudWarning, reconnectAccount]);
   useEffect(() => { if (storageWarning) showToast(storageWarning, 'error'); }, [storageWarning, showToast]);
 
   // Back/forward restores the requested local note without allowing the outgoing
@@ -787,12 +897,12 @@ export default function App() {
           // guest note/folder migration still runs before fetchItems so the
           // newly claimed items appear immediately.
           void retryAccountSync(currentUser.uid).catch(() => {
-            if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; Retry cloud sync after checking connectivity and rules.');
+            if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; they will retry automatically when connected.', 'sync');
           });
           if (!valid()) return;
           await migrateGuestDataToUserRef.current?.(currentUser.uid, loadGuestFolders(), loadGuestNotes(), currentUser.email, currentUser.displayName);
         } catch (err) {
-          if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; Retry cloud sync after checking connectivity and rules.');
+          if (valid()) setCloudWarning('Some cloud changes are pending. Local account data is retained; they will retry automatically when connected.', 'sync');
         }
       }
       if (!valid()) return;
@@ -818,12 +928,7 @@ export default function App() {
       }
       setError('Authentication could not initialize. Reload to retry; existing local data has not been changed.'); setLoading(false);
     });
-    const reconnect = () => {
-      const uid = accountUidRef.current;
-      if (uid) void retryAccountSync(uid).then(() => fetchItems(uid, parentIdRef.current)).catch(() => undefined);
-    };
-    window.addEventListener('online', reconnect);
-    return () => { disposed = true; guard.invalidate(); unsubscribe(); window.removeEventListener('online', reconnect); };
+    return () => { disposed = true; guard.invalidate(); unsubscribe(); };
   }, [fetchItems]);
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -1904,7 +2009,7 @@ export default function App() {
             {importWarning && <div role="alert" className="my-3 p-3 rounded-xl border border-amber-500 text-sm">{importWarning}<button className="ml-3 underline" onClick={() => setImportWarning(null)}>Dismiss</button></div>}
             {cloudWarning && user && <div role="alert" className="my-3 p-4 rounded-xl bg-amber-500/15 border border-amber-500 text-text text-sm">
               {cloudWarning} <button className="ml-3 underline" onClick={() => { void handleSyncLocalToCloud(); }}>Retry cloud sync</button>
-              {readLocalValue(`uninote_conflicts_${user.uid}`) && <button className="ml-3 underline" onClick={() => {
+              {hasConflictBackups(readLocalValue(`uninote_conflicts_${user.uid}`)) && <button className="ml-3 underline" onClick={() => {
                                 downloadFile(readLocalValue(`uninote_conflicts_${user.uid}`) || '[]', 'uninote-conflict-backup.json', 'application/json');
               }}>Download conflict backup</button>}
             </div>}
@@ -2021,6 +2126,17 @@ export default function App() {
                         <p className="text-[11px] text-text/45 leading-relaxed">
                           {folderVault ? `Notes, folders, images and visuals are mirrored to ${folderVault.name}.` : 'Choose a device folder to keep a durable local copy. Your existing browser vault is not deleted.'}
                         </p>
+                        {folderVault && (
+                          <button
+                            type="button"
+                            data-testid="disconnect-local-vault"
+                            onClick={requestDisconnectFolderVault}
+                            className="w-full flex items-center justify-center gap-2.5 p-2.5 rounded-xl bg-white/[0.04] border border-white/10 text-text/70 font-semibold text-xs hover:bg-red-950/30 hover:text-red-300 hover:border-red-900/40 transition-all cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                            <span>Disconnect folder vault</span>
+                          </button>
+                        )}
                       </div>
 
                       {/* Supabase Auth or Cloud Sync CTA in Drawer */}
@@ -3522,21 +3638,17 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   const [editorMode, setEditorMode] = useState<'structured' | 'raw'>('raw');
   useEffect(() => { flushPendingContent(); }, [editorMode, settingsOpen, sidebarOpen, isYouTubeModalOpen, isImageModalOpen, isVisualModalOpen, flushPendingContent]);
 
+  // Raw Markdown editing must not pay for the structured segment parser on
+  // every keystroke. Structured view is always available, including for a
+  // plain-text note, and parsing starts only when that view is actually used.
   const parsedSegments = useMemo(() => {
+    if (!isEditing || editorMode !== 'structured') return [];
     return parseContentIntoSegments(textBuffer);
-  }, [textBuffer]);
-
-  const hasMediaInsertions = useMemo(() => {
-    return parsedSegments.some(s => s.type === 'media');
-  }, [parsedSegments]);
+  }, [textBuffer, editorMode, isEditing]);
 
   const hasLatexBlocks = useMemo(() => {
-    return parsedSegments.some(s => s.type === 'latex');
-  }, [parsedSegments]);
-
-  const hasStructuredBlocks = useMemo(() => {
-    return parsedSegments.some(s => s.type === 'media' || s.type === 'latex');
-  }, [parsedSegments]);
+    return isEditing && editorMode === 'structured' && parsedSegments.some(s => s.type === 'latex');
+  }, [parsedSegments, editorMode, isEditing]);
 
   // Collapsed state for individual LaTeX blocks
   // Default is collapsed (folded) as requested ("But by default it's uncollectibsed as I rarely edit latex")
@@ -3710,25 +3822,25 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
   const getEditorSelection = (element = textareaRef.current) => {
     if (!element?.isConnected) return lastEditorCursorRef.current;
     const index = element.dataset.segmentIndex;
-    const offset = index === undefined ? 0 : (parseContentIntoSegments(pendingContentRef.current)[Number(index)]?.start || 0);
+    const offset = index === undefined ? 0 : (parsedSegments[Number(index)]?.start || 0);
     return { start: offset + element.selectionStart, end: offset + element.selectionEnd };
   };
-  const focusEditorSelection = (start: number, end: number) => {
+  const focusEditorSelection = useCallback((start: number, end: number) => {
     const elements = Array.from(document.querySelectorAll<HTMLTextAreaElement>('[data-section-input]'));
     const target = elements.find(element => {
       const index = element.dataset.segmentIndex;
       if (index === undefined) return true;
-      const segment = parseContentIntoSegments(pendingContentRef.current)[Number(index)];
+      const segment = parsedSegments[Number(index)];
       return segment && start >= (segment.start || 0) && end <= (segment.end || 0);
     });
     if (!target) return;
     textareaRef.current = target;
     const segment = target.dataset.segmentIndex;
-    const offset = segment === undefined ? 0 : (parseContentIntoSegments(pendingContentRef.current)[Number(segment)]?.start || 0);
+    const offset = segment === undefined ? 0 : (parsedSegments[Number(segment)]?.start || 0);
     target.focus();
     target.setSelectionRange(Math.max(0, start - offset), Math.max(0, end - offset));
     lastEditorCursorRef.current = { start, end };
-  };
+  }, [parsedSegments]);
 
   const lastTargetedMediaRef = useRef<{
     lineIndex: number;
@@ -3745,7 +3857,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
     if (!selection) return;
     pendingFormatSelection.current = null;
     if (selection.content === pendingContentRef.current) focusEditorSelection(selection.start, selection.end);
-  }, [textBuffer, editorMode]);
+  }, [textBuffer, editorMode, focusEditorSelection]);
   const wrapSelection = (openTag: string, closeTag: string) => {
     if (!textareaRef.current) return;
     const { start, end } = getEditorSelection();
@@ -5446,7 +5558,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
-                {hasStructuredBlocks && (
+                {isEditing && (
                   <button
                     type="button"
                     onClick={() => setEditorMode(prev => prev === 'structured' ? 'raw' : 'structured')}
@@ -5644,7 +5756,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
               )}
             </AnimatePresence>
 
-            {editorMode === 'structured' && hasStructuredBlocks ? (
+            {editorMode === 'structured' ? (
               <div className="space-y-2">
                 {parsedSegments.map((seg, idx) => {
                   if (seg.type === 'media' && seg.media) {

@@ -1,4 +1,5 @@
 import { getMediaReferences } from '../lib/mediaPromotion';
+import { mapWithConcurrency } from '../lib/concurrency';
 import { extractYouTubeId } from '../lib/youtube';
 import { reportStorageFailure, writeLocalValue, readLocalValue, listLocalKeys } from '../lib/localPersistence';
 import {
@@ -426,7 +427,12 @@ export async function compressImageFile(file: File | Blob, maxWidth = 1920, maxH
 }
 
 export async function hydrateMedia(content: string): Promise<void> {
-  await Promise.all(getMediaReferences(content).map(loadObjectUrl));
+  // Real-time refreshes and the editor can submit the same large note many
+  // times. Avoid creating promises for assets whose object URLs are already
+  // resolved; missing assets are deliberately not cached so a later online
+  // retry can still heal them.
+  const pending = getMediaReferences(content).filter(id => !resolved.has(id));
+  await mapWithConcurrency(pending, id => loadObjectUrl(id).then(() => undefined), 4);
 }
 
 /** Which media references can actually be shown right now (local vault only). */

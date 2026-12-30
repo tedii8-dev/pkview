@@ -9,6 +9,7 @@
  * code — a separate store means the new feature can never corrupt images.
  */
 import { reportStorageFailure } from './localPersistence';
+import { mapWithConcurrency } from './concurrency';
 import {
   folderBlobPath, folderMetadataPath, getActiveFolderRoot,
   writeFolderBlob, writeFolderJson,
@@ -518,7 +519,10 @@ export async function repairVisualAsset(id: string): Promise<{ url: string; html
 
 /** Pull every visual referenced by content into the resolution cache. */
 export async function hydrateVisuals(content: string): Promise<void> {
-  await Promise.all(getVisualReferences(content).map(id => loadVisual(id).catch(() => null)));
+  // As with media, avoid rebuilding promises for already-resolved visuals on
+  // every realtime/editor render. Failed lookups remain retryable online.
+  const pending = getVisualReferences(content).filter(id => !resolved.has(id));
+  await mapWithConcurrency(pending, async id => { await loadVisual(id).catch(() => null); }, 4);
 }
 
 export async function localVisualStatus(content: string): Promise<{ ready: string[]; missing: string[] }> {

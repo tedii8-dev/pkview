@@ -8,6 +8,7 @@ import { initializeMediaVault } from './utils/mediaStore';
 import { restoreFolderVault } from './lib/folderVault';
 import { restoreFolderVaultData } from './lib/folderVaultSync';
 import { offerPwaUpdate, setupPwa } from './lib/pwa';
+import { withBootTimeout } from './lib/bootTimeout';
 
 class RootErrorBoundary extends React.Component<{ children: ReactNode }, { hasError: boolean; error: Error | null }> {
   public override state = { hasError: false, error: null as Error | null };
@@ -72,24 +73,6 @@ function registerServiceWorker() {
   }).catch(() => undefined);
 }
 
-const BOOT_STEP_TIMEOUT_MS = 12_000;
-
-/**
- * Startup must never hang on one stalled step (a blocked database, a wedged
- * handle query, a slow filesystem): each phase is raced against a timeout and
- * the application proceeds with whatever hydrated. Steps that lose the race
- * keep running and their stores still notify the UI when they finish.
- */
-function withBootTimeout<T>(promise: Promise<T>, label: string): Promise<T | null> {
-  return Promise.race([
-    promise,
-    new Promise<null>(resolve => setTimeout(() => {
-      console.warn(`Startup step "${label}" exceeded ${BOOT_STEP_TIMEOUT_MS}ms; continuing without it.`);
-      resolve(null);
-    }, BOOT_STEP_TIMEOUT_MS)),
-  ]);
-}
-
 export default function Root() {
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -98,25 +81,54 @@ export default function Root() {
     // Register before vault restoration so a slow/blocked storage handle can
     // never prevent the offline application shell from being installed.
     registerServiceWorker();
-    (async () => {
+
+    // These operations are independent. In particular, do not serialize four
+    // 12-second timeouts: a slow folder handle used to keep the entire app on
+    // its loading screen even when the browser vault was ready.
+    const folderRestoration = restoreFolderVault();
+    const deviceRestoration = hydrateLocalStore();
+    const mediaRestoration = initializeMediaVault().catch(error => {
+      reportStorageFailure('Legacy image migration could not complete. The original data was kept; no notes or images were pruned.');
+      console.warn('Legacy image migration failed', error);
+    });
+    const folderStep = withBootTimeout(folderRestoration, 'folder vault');
+    const deviceStep = withBootTimeout(deviceRestoration, 'device storage');
+    // Keep the legacy migration timeout visible without making it a UI gate.
+    void withBootTimeout(mediaRestoration, 'image vault').catch(() => undefined);
+
+    // Folder-only values and blobs must be restored after their source handle
+    // and the browser mirror are ready. This chain continues after the UI opens
+    // and after a timeout, so a slow filesystem cannot indefinitely block it.
+    const folderDataRestoration = (async () => {
+      await Promise.allSettled([folderRestoration, deviceRestoration, mediaRestoration]);
+      await restoreFolderVaultData();
+    })();
+    void withBootTimeout(folderDataRestoration, 'folder vault data').catch(error => {
+      console.warn('Folder vault data restoration was incomplete', error);
+    });
+    // Attach a rejection handler to the underlying chain as well: after a
+    // timeout the race is already settled, but the real operation can still fail.
+    void folderDataRestoration.catch(error => {
+      console.warn('Folder vault data restoration failed', error);
+    });
+
+    void (async () => {
       try {
-        // Restore the handle before hydrating any store. Permission is queried,
-        // never requested during startup, so this cannot trigger a picker prompt.
-        await withBootTimeout(restoreFolderVault(), 'folder vault');
-        await withBootTimeout(hydrateLocalStore(), 'device storage');
-        try { await withBootTimeout(initializeMediaVault(), 'image vault'); }
-        catch { reportStorageFailure('Legacy image migration could not complete. The original data was kept; no notes or images were pruned.'); }
-        await withBootTimeout(restoreFolderVaultData(), 'folder vault data');
-        // Installed apps may request permanent browser storage silently. Folder
-        // vaulting remains an explicit sidebar choice, not a hidden permission.
-        void requestPersistentStorageIfInstalled();
+        // Only the essential browser mirror and folder-handle checks gate the
+        // first render. Media migration and folder-file hydration continue in
+        // the background and their stores notify the UI when they finish.
+        await Promise.all([folderStep, deviceStep]);
+        if (!cancelled) {
+          setReady(true);
+          // Installed apps may request permanent browser storage silently.
+          // Folder vaulting remains an explicit sidebar choice.
+          void requestPersistentStorageIfInstalled();
+        }
       } catch (error) {
-        // A malformed saved handle or a blocked browser database must not leave
-        // the app stuck on its loading screen. Keep the in-memory/browser vault
-        // usable and make the failed destination visible to the user.
+        // A malformed saved handle or blocked browser database must not leave
+        // the app stuck on its loading screen.
         console.warn('Vault startup restoration was incomplete', error);
         reportStorageFailure('The saved folder vault could not be restored. Your browser data is still available; reconnect the folder or export a backup.');
-      } finally {
         if (!cancelled) setReady(true);
       }
     })();

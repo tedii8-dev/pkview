@@ -44,6 +44,7 @@ describe('UI smoke guards', () => {
     expect(app).toContain('title="Insert Image (Upload or Web Link)"');
     expect(app).toContain('title="Insert YouTube Video"');
     expect(app).toContain('<AuthModal isOpen={isAuthModalOpen}');
+    expect(app.match(/window\.addEventListener\('online'/g) || []).toHaveLength(1);
     expect(app).not.toContain('Sign in with Google');
     expect(app).not.toContain('from \'./firebase\'');
   });
@@ -62,6 +63,6 @@ describe('UI smoke guards', () => {
     expect(app).toContain('{settingsOpen && (');
     expect(modals).not.toContain('Upload simulation folder / ZIP');
     expect(modals).not.toContain('Multi-file folders are bundled into one interactive visual');
-    expect(modals).toContain('Choose folder');
+    expect(modals).not.toContain('Choose folder');
   });
 });

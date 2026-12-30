@@ -10,6 +10,8 @@ import {
   readFolderBlob,
   readFolderText,
   requestFolderDirectoryPicker,
+  restoreFolderVault,
+  subscribeFolderVault,
   writeFolderBlob,
   writeFolderJson,
   writeFolderText,
@@ -107,6 +109,19 @@ describe('explicit folder vault', () => {
     expect(await readFolderText(parent, 'keep.txt')).toBe('do not touch');
     expect(await readFolderText(root, 'manifest.json')).toContain('pk-note-folder-vault');
     expect(getActiveFolderRoot()).toBe(root);
+  });
+
+  it('notifies reactive UI subscribers on activation and disconnect', async () => {
+    const { parent } = await makeFolder();
+    const listener = vi.fn();
+    const unsubscribe = subscribeFolderVault(listener);
+    await activateFolderVault(parent as any);
+    expect(listener).toHaveBeenCalled();
+    expect(getActiveFolderRoot()).not.toBeNull();
+    await clearFolderVault();
+    expect(getActiveFolderRoot()).toBeNull();
+    expect(listener.mock.calls.length).toBeGreaterThanOrEqual(2);
+    unsubscribe();
   });
 
   it('refuses to overwrite a different existing vault', async () => {
@@ -235,6 +250,33 @@ describe('explicit folder vault', () => {
     const visual = await getLocalVisualRecord(visualId);
     expect(visual?.id).toBe(visualId);
     expect(await visual!.blob.text()).toBe('<html>restored visual</html>');
+  });
+
+  it('disconnects without deleting data and reconnects the same folder later', async () => {
+    const { parent, root } = await makeFolder();
+    const selection = await activateFolderVault(parent as any);
+    const key = `uninote_disconnect_safe_${Date.now().toString(16)}`;
+    writeLocalValue(key, 'browser copy stays safe');
+    await flush();
+    const vaultId = localStorage.getItem('uninote_folder_vault_id');
+    const vaultName = localStorage.getItem('uninote_folder_vault_name');
+    expect(vaultId).toBe(selection.vaultId);
+    expect(vaultName).toBe('Documents');
+
+    await clearFolderVault();
+
+    expect(getActiveFolderRoot()).toBeNull();
+    expect(await restoreFolderVault()).toBeNull();
+    // Disconnect is not a delete: the browser value, folder files and identity
+    // remain available for an explicit reconnect.
+    expect(readLocalValue(key)).toBe('browser copy stays safe');
+    expect(await readFolderText(root, `kv/${encodeFolderFilePart(key)}`)).toBe('browser copy stays safe');
+    expect(localStorage.getItem('uninote_folder_vault_id')).toBe(vaultId);
+    expect(localStorage.getItem('uninote_folder_vault_name')).toBe(vaultName);
+
+    const reconnected = await activateFolderVault(parent as any);
+    expect(reconnected.vaultId).toBe(vaultId);
+    expect(getActiveFolderRoot()).toBe(root);
   });
 
   it('keeps repaired display bytes out of the restored folder vault', async () => {

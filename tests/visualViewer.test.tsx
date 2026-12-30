@@ -201,12 +201,14 @@ describe('VisualViewer image layout', () => {
     send('pointermove', 40);
     const stage = screen.getByTestId('visual-gesture-stage');
     const transformed = stage.querySelector('[style*="transform"]');
-    await waitFor(() => expect(transformed?.getAttribute('style')).toContain('translate(40px)'));
+    // CSS serializers may emit either translate(x) or translate(x, 0).
+    const offsetPattern = /translate\(40px(?:, 0px)?\)/;
+    await waitFor(() => expect(transformed?.getAttribute('style')).toMatch(offsetPattern));
 
     send('lostpointercapture', 40);
     send('pointermove', 80);
     await new Promise(resolve => setTimeout(resolve, 0));
-    expect(transformed?.getAttribute('style')).toContain('translate(40px)');
+    expect(transformed?.getAttribute('style')).toMatch(offsetPattern);
   });
 
   it('downloads original bytes when the displayed SVG needs repair', async () => {

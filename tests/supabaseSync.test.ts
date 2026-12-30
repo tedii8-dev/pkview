@@ -105,6 +105,7 @@ import { renderContent } from '../src/uninote/lib/renderContent';
 import { createVaultBackup, planVaultImport } from '../src/uninote/lib/vaultBackup';
 import { buildVisualMarker, prepareVisualBlob } from '../src/uninote/lib/visualMarker';
 import { writeLocalValue } from '../src/uninote/lib/localPersistence';
+import { getCloudWarning, setCloudWarning } from '../src/uninote/lib/cloudStatus';
 
 const uid = 'user-1';
 const clearState = () => {
@@ -115,6 +116,7 @@ describe('Supabase backend (Phase 1 + 2)', () => {
   beforeEach(() => {
     clearState();
     failReads = false;
+    setCloudWarning(null);
     localStorage.clear();
     session = { user: { id: uid, email: 'study@example.com', user_metadata: { full_name: 'Study User' } }, access_token: 'fake' };
     // Trigger the observer so module-level currentUser is populated.
@@ -243,6 +245,29 @@ describe('Supabase backend (Phase 1 + 2)', () => {
       writeLocalValue(`uninote_outbox_${uid}`, '[]');
       writeLocalValue(`uninote_notes_${uid}`, '[]');
     }
+  });
+
+  it('retries an offline edit and clears the refresh warning after reconnection', async () => {
+    // The in-memory persistence mirror intentionally outlives localStorage.clear
+    // in these tests; reset account-specific queues for an isolated scenario.
+    writeLocalValue(`uninote_conflicts_${uid}`, '[]');
+    writeLocalValue(`uninote_media_outbox_${uid}`, '[]');
+    failReads = true;
+    const note = await sync.createNote(uid, 'general', 'Saved while offline', [{ id: 's1', title: 'S', content: 'safe' }]);
+    expect(getCloudWarning()).toMatch(/Cloud sync is pending|Connection is weak/);
+
+    failReads = false;
+    await sync.retryAccountSync(uid);
+    await sync.getAllNotes(uid);
+
+    expect(tables.notes.find(row => row.id === note.id)?.title).toBe('Saved while offline');
+    expect(getCloudWarning()).toBeNull();
+  });
+
+  it('does not erase an unrelated media-health warning on a successful read', async () => {
+    setCloudWarning('Missing image', 'health');
+    await sync.getAllNotes(uid);
+    expect(getCloudWarning()).toBe('Missing image');
   });
 
   it('refuses a media row that points outside the owner storage prefix', async () => {

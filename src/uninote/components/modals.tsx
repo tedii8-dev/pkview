@@ -1057,20 +1057,6 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
                     onChange={(e) => { if (e.target.files?.[0]) handleFile(e.target.files[0]); e.target.value = ''; }}
                     className="hidden"
                   />
-                  <input
-                    ref={folderInputRef}
-                    type="file"
-                    multiple
-                    {...({ webkitdirectory: '' } as any)}
-                    onChange={(e) => {
-                      const list = Array.from(e.target.files || []).map(file => ({
-                        path: (file as any).webkitRelativePath || file.name, blob: file,
-                      }));
-                      if (list.length) handleFolderFiles(list);
-                      e.target.value = '';
-                    }}
-                    className="hidden"
-                  />
                   {!selectedFile && !selectedFolder ? (
                     <div
                       onClick={() => fileInputRef.current?.click()}
@@ -1081,14 +1067,6 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
                       <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-text/40"><Upload className="w-5 h-5" /></div>
                       <p className="text-sm font-medium text-text">Click, drag &amp; drop, or paste a file here</p>
                       <p className="text-xs text-text/40">HTML · SVG · JS · CSS · JSON · images · any code file (≤25 MB)</p>
-                      <button
-                        type="button"
-                        onClick={(e) => { e.stopPropagation(); folderInputRef.current?.click(); }}
-                        className="mt-1 px-3 py-1.5 rounded-xl bg-violet-500/15 border border-violet-500/25 text-violet-200 hover:bg-violet-500/25 text-xs font-semibold transition-colors"
-                        title="Choose a folder of visual files"
-                      >
-                        Choose folder
-                      </button>
                     </div>
                   ) : (
                     <div className="relative rounded-2xl border border-white/10 bg-black/40 p-3 flex items-center gap-3">

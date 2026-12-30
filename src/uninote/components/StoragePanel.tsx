@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { HardDrive, FolderSync, ShieldCheck } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { getStorageStatus, type StorageStatus } from '../lib/localPersistence';
-import { getActiveFolderVault, getSavedFolderVaultName } from '../lib/folderVault';
+import { getActiveFolderVault, getSavedFolderVaultName, subscribeFolderVault, type FolderVaultSelection } from '../lib/folderVault';
 
 export const formatBytes = (bytes: number) => {
   if (bytes < 1024) return `${bytes} B`;
@@ -13,19 +13,44 @@ export const formatBytes = (bytes: number) => {
 
 function useStorageStatus() {
   const [status, setStatus] = useState<StorageStatus | null>(null);
-  const refresh = useCallback(() => { void getStorageStatus().then(setStatus); }, []);
   useEffect(() => {
+    let live = true;
+    let refreshing = false;
+    const refresh = () => {
+      if (!live || refreshing) return;
+      refreshing = true;
+      void getStorageStatus().then(next => { if (live) setStatus(next); }).catch(() => undefined)
+        .finally(() => { refreshing = false; });
+    };
+    const refreshWhenVisible = () => { if (document.visibilityState !== 'hidden') refresh(); };
     refresh();
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [refresh]);
-  return { status, refresh };
+    // Storage estimates are not a five-second UI requirement. Refresh on
+    // visibility/focus/online and at a low background cadence instead of
+    // competing with note editing and blob hydration.
+    const timer = setInterval(refreshWhenVisible, 30_000);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      live = false;
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, []);
+  return { status };
 }
 
 /** Real storage usage plus the explicit folder-vault destination. */
 export function StorageMeter({ noteBytes }: { noteBytes: number }) {
   const { status } = useStorageStatus();
-  const folder = getActiveFolderVault();
+  const [folder, setFolder] = useState<FolderVaultSelection | null>(() => getActiveFolderVault());
+  useEffect(() => {
+    const syncFolder = () => setFolder(getActiveFolderVault());
+    syncFolder();
+    return subscribeFolderVault(syncFolder);
+  }, []);
   const savedVaultName = !folder ? getSavedFolderVaultName() : null;
   const quota = status?.quota || 0;
   const usage = status?.usage || 0;
@@ -52,7 +77,7 @@ export function StorageMeter({ noteBytes }: { noteBytes: number }) {
       {!folder && savedVaultName && (
         <div className="flex items-start gap-2 text-[11px] text-amber-400/90 leading-relaxed">
           <FolderSync className="w-4 h-4 shrink-0" />
-          <span>Saved folder vault “{savedVaultName}” is not connected on this device. Your notes are safe in browser storage — open the user panel and choose Switch local Vault, then pick that folder again to reconnect mirroring.</span>
+          <span>Folder vault “{savedVaultName}” is disconnected. Your notes are safe in browser storage — open the user panel and choose Switch local Vault, then pick that same folder to reconnect mirroring. The folder&apos;s files were not deleted.</span>
         </div>
       )}
     </div>

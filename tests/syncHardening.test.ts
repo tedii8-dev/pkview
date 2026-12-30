@@ -5,6 +5,7 @@ const tables: Record<string, Row[]> = { folders: [], notes: [], media: [] };
 const storage = new Map<string, Blob>();
 let uploadGate: Promise<void> | null = null;
 let uploadStarted: (() => void) | null = null;
+let failUploads = false;
 let session: any = null;
 let delayedGetSession = false;
 let failReads = false;
@@ -80,6 +81,7 @@ const fakeClient = {
       return {
         async upload(path: string, blob: Blob) {
           if (bucket !== 'vault-media' || !path.startsWith('user-1/')) return { error: { message: 'RLS violation' } };
+          if (failUploads) return { error: { message: 'forced upload failure' } };
           if (uploadGate) { uploadStarted?.(); await uploadGate; }
           storage.set(path, blob);
           return { error: null };
@@ -97,9 +99,10 @@ vi.mock('../src/uninote/lib/supabaseClient', () => ({ isSupabaseConfigured: true
 
 import * as sync from '../src/uninote/supabase';
 import { registerLocalBlob } from '../src/uninote/utils/mediaStore';
+import { writeLocalValue } from '../src/uninote/lib/localPersistence';
 import { prepareVisualBlob, buildVisualMarker } from '../src/uninote/lib/visualMarker';
 import { registerPreparedVisual } from '../src/uninote/lib/visualsStore';
-import { getCloudWarning } from '../src/uninote/lib/cloudStatus';
+import { getCloudWarning, setCloudWarning } from '../src/uninote/lib/cloudStatus';
 import { mergeVersions } from '../src/uninote/lib/cloudSync';
 import type { Note } from '../src/uninote/supabase';
 import { isNoteDeleted, listTrash } from '../src/uninote/lib/trash';
@@ -110,7 +113,7 @@ const uid = 'user-1';
 beforeEach(() => {
   tables.folders = []; tables.notes = []; tables.media = []; storage.clear();
   localStorage.clear();
-  uploadGate = null; uploadStarted = null; delayedGetSession = false; failReads = false; failDeletes = false;
+  uploadGate = null; uploadStarted = null; delayedGetSession = false; failReads = false; failDeletes = false; failUploads = false;
   session = { user: { id: uid, email: 'study@example.com', user_metadata: { full_name: 'Study User' } }, access_token: 'fake' };
   sync.observeAuth(() => undefined, () => undefined);
 });
@@ -259,6 +262,42 @@ describe('Sync & auth hardening', () => {
     await sync.retryAccountSync(uid);
     expect(tables.notes.some(row => row.id === note.id)).toBe(false);
     await expect(sync.saveNoteDirect(uid, { ...note, title: 'Must not resurrect' })).rejects.toThrow(/permanently deleted/i);
+  });
+
+  it('does not turn a cloud-only staged media ID into a perpetual sync warning', async () => {
+    const missingId = `media_${'f'.repeat(64)}.png`;
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_outbox_${uid}`, JSON.stringify([missingId]));
+    writeLocalValue(`uninote_media_receipts_${uid}`, '{}');
+    setCloudWarning('Some images or visuals are still uploading. Local copies are safe; they will retry automatically when connected.', 'sync');
+
+    await sync.retryAccountSync(uid);
+
+    expect(sync.pendingMediaUploads(uid)).toContain(missingId);
+    const health = await sync.checkMediaHealth(uid, [{
+      id: 'missing-media-note', folderId: 'general', title: 'Missing media', createdAt: 1,
+      sections: [{ id: 's1', title: 'S', content: `![missing](${missingId})` }],
+    }]);
+    expect(health.pending).not.toContain(missingId);
+    expect(getCloudWarning()).toBeNull();
+  });
+
+  it('keeps a real upload failure visible until a later retry succeeds', async () => {
+    const imageId = await registerLocalBlob(new Blob(['retry me'], { type: 'image/png' }), 'retry.png');
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_receipts_${uid}`, '{}');
+    failUploads = true;
+    try {
+      await expect(sync.uploadVaultImage(uid, imageId)).rejects.toThrow(/forced upload failure/);
+      expect(getCloudWarning()).toMatch(/could not upload/);
+    } finally {
+      failUploads = false;
+    }
+
+    await sync.retryAccountSync(uid);
+    expect(sync.pendingMediaUploads(uid)).not.toContain(imageId);
+    expect(getCloudWarning()).toBeNull();
   });
 });
 

@@ -20,7 +20,10 @@ export interface ProjectRuntime {
 let runtimePromise: Promise<ProjectRuntime> | null = null;
 
 async function readRuntimeAsset(path: string): Promise<string> {
-  const response = await fetch(path, { cache: 'force-cache' });
+  // These generated files have stable URLs but change between deployments.
+  // Revalidate them instead of pinning the first compiler forever; the service
+  // worker still supplies its cached copy when the network is unavailable.
+  const response = await fetch(path, { cache: 'no-cache' });
   if (!response.ok) throw new Error(`Project runtime asset ${path} is unavailable (${response.status}).`);
   return response.text();
 }

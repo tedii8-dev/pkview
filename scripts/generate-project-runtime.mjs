@@ -117,11 +117,11 @@ const definitions = [
   ['three', 'THREE', THREE],
 ];
 for (const [namespace, specifier] of ADDONS) {
-  const module = await import(specifier);
+  const addonModule = await import(specifier);
   // Every addon is reachable both via its examples path and the three/addons
   // alias, so uploaded code never has to know the difference.
-  definitions.push([specifier, namespace, module]);
-  definitions.push([specifier.replace(/^three\/examples\/jsm\//, 'three/addons/'), namespace, module]);
+  definitions.push([specifier, namespace, addonModule]);
+  definitions.push([specifier.replace(/^three\/examples\/jsm\//, 'three/addons/'), namespace, addonModule]);
 }
 
 /** Static export surface for one namespace object (CJS APIs live on `default`). */

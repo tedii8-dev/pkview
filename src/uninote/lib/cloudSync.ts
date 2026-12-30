@@ -19,6 +19,19 @@ export function timestampMs(value: any): number {
 }
 export interface Versioned { id: string; updatedAt?: any; createdAt?: any; deletedAt?: number }
 export const version = (item: Versioned) => timestampMs(item.updatedAt || item.createdAt);
+
+/** Empty conflict arrays are not backups and must not keep a warning alive. */
+export function hasConflictBackups(raw: string | null): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.length > 0 : Boolean(parsed);
+  } catch {
+    // A malformed non-empty value is safer to surface than to silently hide.
+    return true;
+  }
+}
+
 /** Cloud wins timestamp ties; tombstones are never overridden by stale cached data. */
 export function mergeVersions<T extends Versioned>(local: T[], cloud: T[]): T[] {
   const map = new Map(local.map(item => [item.id, item]));

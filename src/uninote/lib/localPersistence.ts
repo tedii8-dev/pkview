@@ -14,6 +14,7 @@ import {
   readFolderText,
   removeFolderFile,
   writeFolderText,
+  subscribeFolderVaultDisconnect,
 } from './folderVault';
 
 const DB_NAME = 'uninote_kv_db';
@@ -32,6 +33,20 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let flushing: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach(listener => listener());
+let folderVaultGeneration = 0;
+
+// A disconnect retires the folder destination, not the browser's authoritative
+// copy. Move any unsent folder values/deletes into the IndexedDB lane before
+// dropping the folder queues; an in-flight flush uses the generation below so
+// it cannot put those entries back afterwards.
+subscribeFolderVaultDisconnect(() => {
+  folderVaultGeneration++;
+  for (const [key, value] of folderFailed) if (!dirty.has(key)) dirty.set(key, value);
+  for (const [key, value] of folderDirty) if (!dirty.has(key)) dirty.set(key, value);
+  folderFailed.clear();
+  folderDirty.clear();
+  scheduleFlush();
+});
 
 export const getStorageWarning = () => warning;
 export const subscribeStorageWarnings = (listener: () => void) => {
@@ -192,16 +207,36 @@ function retainFailure(
   }
 }
 
+function moveFolderWritesToBrowser(batch?: Map<string, string | null>): void {
+  const sources = batch ? [batch] : [folderFailed, folderDirty];
+  for (const source of sources) {
+    for (const [key, value] of source) if (!dirty.has(key)) dirty.set(key, value);
+  }
+  if (batch) {
+    // This batch is now represented in the browser lane. Do not let an older
+    // folder failure be retried after a newer edit or a destination change.
+    for (const key of batch.keys()) folderFailed.delete(key);
+  }
+  if (!batch) {
+    folderFailed.clear();
+    folderDirty.clear();
+  }
+}
+
 export function flush(): Promise<void> {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+  const root = getActiveFolderRoot();
+  // A disconnected folder is not a retry destination. Preserve its queued
+  // values in IndexedDB instead of leaving folderDirty/folderFailed forever.
+  if (!root && (folderDirty.size || folderFailed.size)) moveFolderWritesToBrowser();
   if (flushing) return flushing.then(() => (dirty.size || folderDirty.size ? flush() : undefined));
   if (!dirty.size && !folderDirty.size) return Promise.resolve();
+  const generation = folderVaultGeneration;
   const idbBatch = new Map(dirty);
-  const folderBatch = new Map(folderDirty);
+  const folderBatch = root ? new Map(folderDirty) : new Map<string, string | null>();
   dirty.clear();
   folderDirty.clear();
-  const root = getActiveFolderRoot();
-  flushing = (async () => {
+  const current = (async () => {
     if (idbBatch.size) {
       try { await writeIndexedDbBatch(idbBatch); }
       catch {
@@ -209,25 +244,40 @@ export function flush(): Promise<void> {
         reportStorageFailure('Your device storage is full or blocked. Latest changes remain in this tab only. Free some space, then tap “Retry saving”.');
       }
     }
-    if (folderBatch.size) {
-      if (!root) {
-        // Do not silently drop a folder operation if the selected handle was
-        // cleared while a flush was in flight.
-        for (const [key, value] of folderBatch) if (!folderDirty.has(key)) folderDirty.set(key, value);
+    if (folderBatch.size && root) {
+      const destinationChanged = () => generation !== folderVaultGeneration || getActiveFolderRoot() !== root;
+      if (destinationChanged()) {
+        // The browser half may have taken long enough for disconnect/switch.
+        // Do not start even the first old-folder operation in that case.
+        moveFolderWritesToBrowser(folderBatch);
       } else {
-        try { await writeFolderBatch(folderBatch, root); }
-        catch {
-          retainFailure(folderFailed, folderBatch, folderDirty);
-          reportStorageFailure('The selected folder could not be updated. Your browser copy is safe; reconnect the folder or download a backup before closing.');
+        try {
+          await writeFolderBatch(folderBatch, root);
+        } catch (error: any) {
+          if (destinationChanged() || error?.name === 'FolderVaultDisconnectedError') {
+            // Intentional disconnect/cancellation is not a folder failure. Keep
+            // the exact browser value/delete in the durable browser lane.
+            moveFolderWritesToBrowser(folderBatch);
+          } else {
+            retainFailure(folderFailed, folderBatch, folderDirty);
+            reportStorageFailure('The selected folder could not be updated. Your browser copy is safe; reconnect the folder or download a backup before closing.');
+          }
         }
+        // If disconnect won the race even though the old write completed, make
+        // sure the browser copy is durable before the old queue is forgotten.
+        if (destinationChanged()) moveFolderWritesToBrowser(folderBatch);
       }
+    } else if (folderBatch.size) {
+      moveFolderWritesToBrowser(folderBatch);
     }
     if (!failed.size && !folderFailed.size && !dirty.size && !folderDirty.size && warning) {
       warning = null;
       emit();
     }
   })().finally(() => { flushing = null; });
-  return flushing;
+  flushing = current;
+  // Include edits and disconnect handoffs that arrived during this flush.
+  return current.then(() => (dirty.size || folderDirty.size ? flush() : undefined));
 }
 
 export function readLocalValue(key: string): string | null {
@@ -256,7 +306,12 @@ export function removeLocalValue(key: string) {
 
 export function retryPendingWrites(): boolean {
   for (const [key, value] of failed) if (!dirty.has(key)) dirty.set(key, value);
-  for (const [key, value] of folderFailed) if (!folderDirty.has(key)) folderDirty.set(key, value);
+  if (getActiveFolderRoot()) {
+    for (const [key, value] of folderFailed) if (!folderDirty.has(key)) folderDirty.set(key, value);
+  } else if (folderFailed.size) {
+    // Never requeue a retired folder destination from the online handler.
+    moveFolderWritesToBrowser();
+  }
   void flush();
   return failed.size === 0 && folderFailed.size === 0;
 }

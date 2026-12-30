@@ -1,7 +1,7 @@
 /* Pk-Note offline shell. Notes/images remain in IndexedDB; this caches only
  * same-origin application code and static assets. */
 const CACHE_PREFIX = 'pk-note-shell-';
-const CACHE = `${CACHE_PREFIX}v6`;
+const CACHE = `${CACHE_PREFIX}v7`;
 const ROOT = '/';
 const ROOT_URL = new URL(ROOT, self.location.origin).href;
 const PRECACHE_ASSETS = [
@@ -25,6 +25,12 @@ const staticAsset = url => sameOrigin(url) && (
   || url.pathname === '/pk-tailwind-browser.js'
   || url.pathname.startsWith('/prompts/')
   || /\.(?:png|svg|ico|woff2?)$/i.test(url.pathname)
+);
+// Next's /_next/static and bundled font files are content-addressed or
+// effectively immutable. Generated vendor files and other static assets must
+// instead revalidate so a deployment is not hidden by an old cache entry.
+const cacheFirstAsset = url => sameOrigin(url) && (
+  url.pathname.startsWith('/_next/static/') || url.pathname.startsWith('/fonts/')
 );
 const requestFor = value => new Request(new URL(value, self.location.origin).href, { cache: 'no-store' });
 
@@ -151,12 +157,15 @@ self.addEventListener('fetch', event => {
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(request) || await cache.match(request, { ignoreSearch: true });
-    if (cached) return cached;
+    if (cacheFirstAsset(url) && cached) return cached;
     try {
       const response = await fetch(request);
       await cacheResponse(cache, request, response);
       return response;
     } catch {
+      // Offline fallback applies to every static asset, including assets that
+      // normally revalidate while online.
+      if (cached) return cached;
       return Response.error();
     }
   })());

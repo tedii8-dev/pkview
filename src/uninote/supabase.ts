@@ -14,8 +14,9 @@ import type { User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { getSupabase, isSupabaseConfigured } from './lib/supabaseClient';
 import { createAccountSync } from './lib/accountSync';
 import { createWriteQueue, mergeVersions, timestampMs, version } from './lib/cloudSync';
+import { mapWithConcurrency } from './lib/concurrency';
 import { readLocalValue, writeLocalValue } from './lib/localPersistence';
-import { setCloudWarning } from './lib/cloudStatus';
+import { setCloudWarning, clearCloudWarning, getCloudWarningKind, type CloudWarningKind } from './lib/cloudStatus';
 import { getMediaReferences, promoteMediaContent } from './lib/mediaPromotion';
 import { getVisualReferences, isVisualId, type VisualKind, type VisualSourceKind } from './lib/visualMarker';
 import { canMoveFolder, collectFolderIds } from './lib/folderGraph';
@@ -57,6 +58,50 @@ export interface Note {
 export const getTimestampMs = timestampMs;
 
 let currentUser: AuthUser | null = null;
+
+// Only real upload failures belong in the sync warning. An outbox ID whose
+// Blob is absent locally can be cloud-only and must not keep a generic warning
+// alive after the note outbox has drained.
+const failedMediaUploads = new Map<string, Set<string>>();
+const mediaFailureMessage = 'Some images or visuals could not upload. They remain safe in this browser; they will retry automatically when connected.';
+const markMediaUploadFailed = (uid: string, id: string) => {
+  const failures = failedMediaUploads.get(uid) || new Set<string>();
+  failures.add(id);
+  failedMediaUploads.set(uid, failures);
+};
+const clearMediaUploadFailure = (uid: string, id: string) => {
+  const failures = failedMediaUploads.get(uid);
+  failures?.delete(id);
+  if (failures?.size === 0) failedMediaUploads.delete(uid);
+};
+function hasMediaUploadFailures(uid: string): boolean {
+  const failures = failedMediaUploads.get(uid);
+  if (!failures?.size) return false;
+  // A failure is actionable only while its durable outbox entry exists. This
+  // also prevents an old account/test session from keeping a warning alive
+  // after the entry has been acknowledged or deliberately cleared.
+  let pending: string[];
+  try {
+    const parsed = JSON.parse(readLocalValue(`uninote_media_outbox_${uid}`) || '[]');
+    pending = Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch { return true; }
+  for (const id of [...failures]) if (!pending.includes(id)) failures.delete(id);
+  if (failures.size === 0) failedMediaUploads.delete(uid);
+  return failures.size > 0;
+}
+const reportMediaUploadFailure = (uid: string) => {
+  if (currentUser?.uid !== uid || getCloudWarningKind() === 'conflict') return;
+  setCloudWarning(mediaFailureMessage, 'sync');
+};
+const clearMediaSyncWarningIfSettled = (uid: string) => {
+  if (currentUser?.uid !== uid || hasMediaUploadFailures(uid)) return;
+  let accountPending = true;
+  try {
+    const parsed = JSON.parse(readLocalValue(`uninote_outbox_${uid}`) || '[]');
+    accountPending = !Array.isArray(parsed) || parsed.length > 0;
+  } catch { /* Keep the warning if the outbox cannot be validated. */ }
+  if (!accountPending) clearCloudWarning('sync');
+};
 
 const toAuthUser = (user: SupabaseAuthUser | null | undefined): AuthUser | null => {
   if (!user?.id) return null;
@@ -251,7 +296,13 @@ const accountSync = createAccountSync({
   read: readLocalValue,
   write: writeLocalValue,
   assertOwner,
-  warn: setCloudWarning,
+  warn: (message: string | null, kind: CloudWarningKind = 'other') => {
+    if (message) setCloudWarning(message, kind);
+    else if (kind === 'sync' && currentUser && hasMediaUploadFailures(currentUser.uid)) {
+      // A note acknowledgement must not hide a failed blob upload.
+      reportMediaUploadFailure(currentUser.uid);
+    } else clearCloudWarning(kind);
+  },
   async prepare(uid, kind, data) {
     if (kind === 'notes' && !data.deletedAt) {
       // Sanitize inline data URLs into durable local blobs BEFORE committing
@@ -268,11 +319,7 @@ const accountSync = createAccountSync({
       for (const id of ids) {
         try {
           const task = isVisualId(id) ? uploadVaultVisual(uid, id) : uploadVaultImage(uid, id);
-          void task.catch(() => {
-            if (currentUser?.uid === uid) {
-              setCloudWarning('Some images or visuals are still uploading. Local copies are safe; use Retry cloud sync when connected.');
-            }
-          });
+          void task.catch(() => reportMediaUploadFailure(uid));
         } catch { /* stays staged for retry */ }
       }
     }
@@ -353,12 +400,15 @@ export const getAllFolders = (userId: string): Promise<Folder[]> => dedupeRead(`
     const cloud = (rows || []).map(row => folderFromRow(row as FolderRow));
     const merged = mergeWithOutbox(userId, 'folders', loadGuestFolders(userId), cloud);
     saveGuestFolders(merged, userId);
+    // A successful read proves the connection is back: clear only a stale
+    // refresh warning, never a separate media-health or sync warning.
+    clearCloudWarning('refresh');
     return merged;
   } catch {
     // Only the active account may read its local cache. Never leak a previous
     // user's cached folders after sign-out or an account switch.
     if (currentUser?.uid !== userId) return [];
-    setCloudWarning('Could not refresh cloud folders. Showing the local account cache and pending changes; Retry cloud sync when connected.');
+    setCloudWarning('Connection is weak — showing your saved folders. Everything is safe on this device and will sync automatically when the connection returns.', 'refresh');
     return localWithOutbox(userId, 'folders');
   }
 });
@@ -393,7 +443,7 @@ export const deleteFolderRecursive = async (userId: string, folderId: string): P
     cloudNotes = (noteRes.data || []).map(row => noteFromRow(row as NoteRow));
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
-    setCloudWarning('Cloud folder data is unavailable. The known local subtree was deleted; use Retry cloud sync when connected.');
+    setCloudWarning('Cloud folder data is unavailable. The known local subtree was deleted; it will retry automatically when connected.', 'sync');
   }
   const localFolders = loadGuestFolders(userId);
   const localNotes = loadGuestNotes(userId);
@@ -418,7 +468,7 @@ export const deleteFolderRecursive = async (userId: string, folderId: string): P
     await withTimeout(Promise.all(deletions.map(entry => commitStaged(userId, entry.kind, entry.data))), 15000, 'Delete folder subtree');
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
-    setCloudWarning('Cloud folder deletion is pending. Known local items were removed; use Retry cloud sync when connected.');
+    setCloudWarning('Cloud folder deletion is pending. Known local items were removed; it will retry automatically when connected.', 'sync');
   }
 };
 
@@ -433,12 +483,15 @@ export const getAllNotes = (userId: string): Promise<Note[]> => dedupeRead(`note
     const cloud = (rows || []).map(row => noteFromRow(row as NoteRow));
     const merged = mergeWithOutbox(userId, 'notes', loadGuestNotes(userId), cloud);
     saveGuestNotes(merged, userId);
+    // A successful read proves the connection is back: clear only a stale
+    // refresh warning, never a separate media-health or sync warning.
+    clearCloudWarning('refresh');
     return merged;
   } catch {
     // Only the active account may read its local cache. Never leak a previous
     // user's cached notes after sign-out or an account switch.
     if (currentUser?.uid !== userId) return [];
-    setCloudWarning('Could not refresh cloud notes. Showing the local account cache and pending changes; Retry cloud sync when connected.');
+    setCloudWarning('Connection is weak — showing your saved notes. Everything is safe on this device and will sync automatically when the connection returns.', 'refresh');
     return localWithOutbox(userId, 'notes');
   }
 });
@@ -493,7 +546,7 @@ export const saveNoteDirect = async (userId: string, note: Note, options: { rest
     return await withTimeout(commitStaged(userId, 'notes', data) as Promise<Note>, 30000, 'saveNoteDirect');
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
-    setCloudWarning('Cloud sync is pending. The note is saved in this browser; use Retry cloud sync when connected.');
+    setCloudWarning('Cloud sync is pending. The note is saved in this browser; it will retry automatically when connected.', 'sync');
     return data;
   }
 };
@@ -516,7 +569,7 @@ export const saveFolderDirect = async (userId: string, folder: Folder): Promise<
     return await withTimeout(commitStaged(userId, 'folders', data) as Promise<Folder>, 15000, 'saveFolderDirect');
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
-    setCloudWarning('Cloud sync is pending. The folder is saved in this browser; use Retry cloud sync when connected.');
+    setCloudWarning('Cloud sync is pending. The folder is saved in this browser; it will retry automatically when connected.', 'sync');
     return data;
   }
 };
@@ -552,7 +605,7 @@ export const deleteNote = async (userId: string, noteId: string): Promise<void> 
     await withTimeout(commitStaged(userId, 'notes', tombstone), 15000, 'deleteNote');
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
-    setCloudWarning('Cloud delete is pending. The note is removed in this browser; use Retry cloud sync when connected.');
+    setCloudWarning('Cloud delete is pending. The note is removed in this browser; it will retry automatically when connected.', 'sync');
   }
 };
 
@@ -584,7 +637,7 @@ export const permanentlyDeleteNote = async (userId: string, noteId: string): Pro
     return 'deleted';
   } catch (error) {
     if (currentUser?.uid !== userId) throw error;
-    setCloudWarning('Permanent deletion is pending. The note was removed from this browser; reconnect and use Retry cloud sync to finish.');
+    setCloudWarning('Permanent deletion is pending. The note was removed from this browser; it will finish automatically when connected.', 'sync');
     return 'pending';
   }
 };
@@ -669,53 +722,74 @@ const readLocalVaultBlob = async (id: string): Promise<CloudBlobMeta | null> => 
 export async function uploadVaultBlob(uid: string, id: string, meta?: Partial<CloudBlobMeta>): Promise<string> {
   if (isVisualId(id)) id = id.toLowerCase();
   if (!isVisualId(id) && !/^media_[a-zA-Z0-9._-]+$/.test(id)) throw new Error('Invalid vault blob ID');
+  const settled = () => {
+    clearMediaUploadFailure(uid, id);
+    clearMediaSyncWarningIfSettled(uid);
+  };
   const receipt = readMediaMap(mediaReceiptsKey(uid))[id];
-  if (receipt) return id;
-  return enqueueBlobUpload(`${uid}/${id}`, async () => {
-    assertOwner(uid);
-    if (readMediaMap(mediaReceiptsKey(uid))[id]) return id;
-    stageMedia(uid, id);
-    const local = await readLocalVaultBlob(id);
-    if (!local && !meta?.blob) {
-      // Blob lives on another device only; keep staged for retry, never block the note.
-      console.warn('Vault blob not present in this browser; cloud backup stays staged:', id);
-      return id;
-    }
-    const blob = meta?.blob || local!.blob;
-    if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Blob exceeds the 45 MB cloud upload limit');
-    if (isVisualId(id) && !(await matchesVisualIdDigest(blob, id))) {
-      // A legacy/repaired local record may have different bytes under an old
-      // ID. Never overwrite the cloud's original object with those bytes.
-      stageMedia(uid, id);
-      throw new Error('Visual bytes do not match the original content hash; refusing to re-upload repaired bytes under that ID.');
-    }
-    const mime = (meta?.mime || local?.mime || blob.type || 'application/octet-stream').toLowerCase();
-    const storagePath = `${uid}/${id}`;
-    const sb = getSupabase();
-    const { error: uploadErr } = await sb.storage.from(VAULT_BUCKET).upload(storagePath, blob, {
-      upsert: true,
-      contentType: mime,
-      cacheControl: '3600',
-    });
-    check(uploadErr, 'Upload vault blob');
-    const row: MediaRow = {
-      user_id: uid,
-      id,
-      filename: meta?.filename || local?.filename || '',
-      mime,
-      size: blob.size,
-      storage_path: storagePath,
-      updated_at: Date.now(),
-      kind: meta?.kind ?? local?.kind ?? (isVisualId(id) ? 'diagram' : null),
-      source_kind: meta?.sourceKind ?? local?.sourceKind ?? (isVisualId(id) ? 'html' : null),
-      title: meta?.title ?? local?.title ?? null,
-    };
-    const { error: indexErr } = await sb.from('media').upsert(row, { onConflict: 'user_id,id' });
-    check(indexErr, 'Index vault blob');
-    writeLocalValue(mediaReceiptsKey(uid), JSON.stringify({ ...readMediaMap(mediaReceiptsKey(uid)), [id]: 'supabase' }));
+  if (receipt) {
+    // Heal a crash between writing the receipt and removing the outbox ID.
     settleMedia(uid, id);
+    settled();
     return id;
-  });
+  }
+  try {
+    const result = await enqueueBlobUpload(`${uid}/${id}`, async () => {
+      assertOwner(uid);
+      if (readMediaMap(mediaReceiptsKey(uid))[id]) {
+        settleMedia(uid, id);
+        return id;
+      }
+      stageMedia(uid, id);
+      const local = await readLocalVaultBlob(id);
+      if (!local && !meta?.blob) {
+        // Blob lives on another device only; keep staged for retry, never block
+        // the note or mislabel this unavailable local copy as an upload error.
+        console.warn('Vault blob not present in this browser; cloud backup stays staged:', id);
+        return id;
+      }
+      const blob = meta?.blob || local!.blob;
+      if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Blob exceeds the 45 MB cloud upload limit');
+      if (isVisualId(id) && !(await matchesVisualIdDigest(blob, id))) {
+        // A legacy/repaired local record may have different bytes under an old
+        // ID. Never overwrite the cloud's original object with those bytes.
+        stageMedia(uid, id);
+        throw new Error('Visual bytes do not match the original content hash; refusing to re-upload repaired bytes under that ID.');
+      }
+      const mime = (meta?.mime || local?.mime || blob.type || 'application/octet-stream').toLowerCase();
+      const storagePath = `${uid}/${id}`;
+      const sb = getSupabase();
+      const { error: uploadErr } = await sb.storage.from(VAULT_BUCKET).upload(storagePath, blob, {
+        upsert: true,
+        contentType: mime,
+        cacheControl: '3600',
+      });
+      check(uploadErr, 'Upload vault blob');
+      const row: MediaRow = {
+        user_id: uid,
+        id,
+        filename: meta?.filename || local?.filename || '',
+        mime,
+        size: blob.size,
+        storage_path: storagePath,
+        updated_at: Date.now(),
+        kind: meta?.kind ?? local?.kind ?? (isVisualId(id) ? 'diagram' : null),
+        source_kind: meta?.sourceKind ?? local?.sourceKind ?? (isVisualId(id) ? 'html' : null),
+        title: meta?.title ?? local?.title ?? null,
+      };
+      const { error: indexErr } = await sb.from('media').upsert(row, { onConflict: 'user_id,id' });
+      check(indexErr, 'Index vault blob');
+      writeLocalValue(mediaReceiptsKey(uid), JSON.stringify({ ...readMediaMap(mediaReceiptsKey(uid)), [id]: 'supabase' }));
+      settleMedia(uid, id);
+      return id;
+    });
+    settled();
+    return result;
+  } catch (error) {
+    markMediaUploadFailed(uid, id);
+    reportMediaUploadFailure(uid);
+    throw error;
+  }
 }
 
 export const uploadVaultImage = (uid: string, id: string): Promise<string> => uploadVaultBlob(uid, id);
@@ -725,7 +799,7 @@ export const uploadImageFile = async (userId: string, file: File | Blob, filenam
   const id = await registerLocalBlob(file, filename);
   if (!userId || userId === 'guest' || userId === 'guest_user') return id;
   try { return await uploadVaultImage(userId, id); }
-  catch { setCloudWarning('Image saved in this browser. Cloud upload is pending; use Retry cloud sync when connected.'); return id; }
+  catch { reportMediaUploadFailure(userId); return id; }
 };
 
 /** Fetch a cloud blob by id and hydrate it into the appropriate local vault. */
@@ -789,17 +863,28 @@ setCloudVisualFetcher(async (id: string): Promise<CloudBlobMeta | null> => {
   return fetchVaultBlobFromCloud(uid, id);
 });
 
+const mediaRetryInFlight = new Map<string, Promise<void>>();
+
 /** Drain staged blobs with bounded parallelism so many large files never stall. */
-export const retryMediaUploads = async (uid: string): Promise<void> => {
-  const ids = readMediaOutbox(uid);
-  const concurrency = 3;
-  let cursor = 0;
-  await Promise.allSettled(Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
-    while (cursor < ids.length && currentUser?.uid === uid) {
-      const id = ids[cursor++];
-      try { await uploadVaultBlob(uid, id); } catch { /* stays staged for a later retry */ }
-    }
-  }));
+export const retryMediaUploads = (uid: string): Promise<void> => {
+  const existing = mediaRetryInFlight.get(uid);
+  if (existing) return existing;
+  const run = (async () => {
+    const ids = readMediaOutbox(uid);
+    const concurrency = 3;
+    let cursor = 0;
+    await Promise.allSettled(Array.from({ length: Math.min(concurrency, ids.length) }, async () => {
+      while (cursor < ids.length && currentUser?.uid === uid) {
+        const id = ids[cursor++];
+        try { await uploadVaultBlob(uid, id); } catch { /* stays staged for a later retry */ }
+      }
+    }));
+  })();
+  mediaRetryInFlight.set(uid, run);
+  void run.finally(() => {
+    if (mediaRetryInFlight.get(uid) === run) mediaRetryInFlight.delete(uid);
+  }).catch(() => undefined);
+  return run;
 };
 
 export const retryAccountSync = async (uid: string): Promise<void> => {
@@ -809,6 +894,11 @@ export const retryAccountSync = async (uid: string): Promise<void> => {
   const results = await Promise.allSettled([retryMediaUploads(uid), accountSync.retry(uid)]);
   const failure = results.find(result => result.status === 'rejected') as PromiseRejectedResult | undefined;
   if (failure) throw failure.reason;
+  // An ID can remain staged when this browser does not have its bytes (for
+  // example, a cloud-only reference). That is unavailable media, not a failed
+  // upload: never turn it into a generic warning or a permanent poll loop.
+  if (hasMediaUploadFailures(uid)) reportMediaUploadFailure(uid);
+  else clearMediaSyncWarningIfSettled(uid);
 };
 
 /** Health of both image and visual references for a set of notes. */
@@ -817,14 +907,30 @@ export async function checkMediaHealth(uid: string, notes: Note[]): Promise<{ re
     ...getMediaReferences(section.content), ...getVisualReferences(section.content),
   ])))];
   const receipts = readMediaMap(mediaReceiptsKey(uid));
-  const missing: string[] = [];
-  for (const id of ids) {
-    if (await readLocalVaultBlob(id)) continue;
-    if (receipts[id]) continue;
-    const cloud = await fetchVaultBlobFromCloud(uid, id).catch(() => null);
-    if (!cloud) missing.push(id);
-  }
-  return { ready: ids.length - missing.length, missing, pending: readMediaOutbox(uid) };
+  const missingFlags = new Array<boolean>(ids.length).fill(false);
+  // A large note must not perform one network round-trip per asset. Keep the
+  // original ID order for stable UI messages while bounding active work to 4.
+  await mapWithConcurrency(ids, async (id, index) => {
+    try {
+      if (await readLocalVaultBlob(id) || receipts[id]) return;
+      const cloud = await fetchVaultBlobFromCloud(uid, id);
+      if (!cloud) missingFlags[index] = true;
+    } catch {
+      missingFlags[index] = true;
+    }
+  }, 4);
+  const missing = ids.filter((_, index) => missingFlags[index]);
+  // Only an ID with local bytes is a retryable upload. A staged cloud-only ID
+  // remains in pendingMediaUploads for future hydration, but must not create a
+  // perpetual health warning or polling loop on this device.
+  const outbox = readMediaOutbox(uid);
+  const pendingFlags = new Array<boolean>(outbox.length).fill(false);
+  const settledReceipts = readMediaMap(mediaReceiptsKey(uid));
+  await mapWithConcurrency(outbox, async (id, index) => {
+    if (!settledReceipts[id] && await readLocalVaultBlob(id)) pendingFlags[index] = true;
+  }, 4);
+  const pending = outbox.filter((_, index) => pendingFlags[index]);
+  return { ready: ids.length - missing.length, missing, pending };
 }
 
 /** Local-first helper kept for callers that need a data URL of a cloud image. */

@@ -1,7 +1,9 @@
-import { createWriteQueue, mergeVersions, version, type Versioned } from './cloudSync';
+import { createWriteQueue, hasConflictBackups, mergeVersions, version, type Versioned } from './cloudSync';
 export type AccountKind = 'notes' | 'folders';
 export type AccountItem = Versioned & Record<string, any>;
 interface PendingWrite { kind: AccountKind; data: AccountItem }
+type AccountWarningKind = 'sync' | 'conflict';
+const CONFLICT_WARNING = 'A newer cloud version or deletion was kept. Download the conflict backup to recover your attempted edit.';
 interface Dependencies {
   read(key: string): string | null;
   write(key: string, value: string): unknown;
@@ -9,15 +11,21 @@ interface Dependencies {
   prepare(uid: string, kind: AccountKind, data: AccountItem): Promise<AccountItem>;
   commit(uid: string, kind: AccountKind, data: AccountItem): Promise<AccountItem>;
   cache(uid: string, kind: AccountKind, data: AccountItem): void;
-  warn(message: string | null): void;
+  warn(message: string | null, kind?: AccountWarningKind): void;
 }
 /** Durable staging is separate from acknowledgement, so failed/time-limited writes remain replayable. */
 export function createAccountSync(deps: Dependencies) {
   const enqueue = createWriteQueue();
   const retryInFlight = new Map<string, Promise<void>>();
-  const warn = (uid: string, message: string | null) => {
+  const warn = (uid: string, message: string | null, kind: AccountWarningKind = 'sync') => {
     try { deps.assertOwner(uid); } catch { return; }
-    deps.warn(message);
+    deps.warn(message, kind);
+  };
+  const warnSyncSettled = (uid: string) => {
+    // A durable conflict backup is still actionable; never leave a stale
+    // generic "pending" message after the outbox has actually drained.
+    if (hasConflictBackups(deps.read(`uninote_conflicts_${uid}`))) warn(uid, CONFLICT_WARNING, 'conflict');
+    else warn(uid, null, 'sync');
   };
   // Compare only durable cloud fields. Client-only flags (isLocalOnly,
   // isImported) and string-vs-number timestamps from PostgREST are never
@@ -78,11 +86,11 @@ export function createAccountSync(deps: Dependencies) {
         deps.write(key(uid), JSON.stringify(entries.filter(p => p !== own)));
         deps.cache(uid, kind, result);
       }
-      if (conflict) warn(uid, 'A newer cloud version or deletion was kept. Download the conflict backup to recover your attempted edit.');
-      else if (!pending(uid).length && !deps.read(`uninote_conflicts_${uid}`)) warn(uid, null);
+      if (conflict) warn(uid, CONFLICT_WARNING, 'conflict');
+      else if (!pending(uid).length) warnSyncSettled(uid);
       return result;
     }).catch(error => {
-      warn(uid, 'Cloud sync is pending or failed. Local data and image Blobs are retained. Check connectivity, then use Retry cloud sync.');
+      warn(uid, 'Cloud sync is pending or failed. Local data and image Blobs are retained; they will retry automatically when connected.');
       throw error;
     });
   }
@@ -106,7 +114,7 @@ export function createAccountSync(deps: Dependencies) {
           const failure = results.find(result => result.status === 'rejected') as PromiseRejectedResult | undefined;
           if (failure) throw failure.reason;
         }
-        if (!deps.read(`uninote_conflicts_${uid}`)) warn(uid, null);
+        warnSyncSettled(uid);
       })();
       retryInFlight.set(uid, run);
       void run.finally(() => {

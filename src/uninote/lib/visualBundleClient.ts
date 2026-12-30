@@ -18,12 +18,25 @@ type WorkerOutcome =
 let workerInstance: Worker | null = null;
 let workerAttempted = false;
 let nextRequestId = 0;
-const pendingRequests = new Map<number, (outcome: WorkerOutcome) => void>();
+const pendingRequests = new Map<number, (outcome: WorkerOutcome | null) => void>();
 
 function abandonPending() {
   const waiting = [...pendingRequests.values()];
   pendingRequests.clear();
-  waiting.forEach(resolve => resolve({ status: 'error', message: 'The simulation compiler restarted. Retrying on the main thread.' }));
+  // A crashed, timed-out, or unpostable worker is an infrastructure failure,
+  // not a project compile error. Resolve its callers as unavailable so the
+  // public wrappers can retry the same operation on the main thread.
+  waiting.forEach(resolve => resolve(null));
+}
+
+function discardWorker(worker: Worker) {
+  worker.terminate();
+  // A late error from an older worker must not cancel requests belonging to a
+  // newer worker that has already replaced it.
+  if (workerInstance !== worker) return;
+  workerInstance = null;
+  workerAttempted = false;
+  abandonPending();
 }
 
 function getWorker(): Worker | null {
@@ -35,6 +48,9 @@ function getWorker(): Worker | null {
   if (typeof Worker === 'undefined' || typeof window === 'undefined') return null;
   try {
     const worker = new Worker(new URL('./visualBundle.worker.ts', import.meta.url), { type: 'module' });
+    // Publish the instance before installing handlers so even a synchronous
+    // constructor/error callback cannot leave a dead worker cached.
+    workerInstance = worker;
     worker.onmessage = (event: MessageEvent) => {
       const data = event.data as { id?: number; ok?: boolean; value?: PreparedVisual; error?: string } | null;
       const resolve = data && typeof data.id === 'number' ? pendingRequests.get(data.id) : undefined;
@@ -44,12 +60,11 @@ function getWorker(): Worker | null {
       else resolve({ status: 'error', message: data.error || 'The simulation could not be compiled.' });
     };
     worker.onerror = () => {
-      abandonPending();
-      // A dead worker must not poison future calls: allow one more attempt.
-      workerInstance = null;
-      workerAttempted = false;
+      // Stop the failed worker before retrying elsewhere. Merely clearing the
+      // reference would leave a running/zombie worker consuming CPU and could
+      // allow a late response to be mistaken for a new request.
+      discardWorker(worker);
     };
-    workerInstance = worker;
   } catch {
     workerInstance = null;
   }
@@ -62,7 +77,13 @@ function runInWorker(op: 'zip' | 'folder', payload: Record<string, unknown>): Pr
   return new Promise<WorkerOutcome | null>(resolve => {
     const id = ++nextRequestId;
     const timer = setTimeout(() => {
-      if (pendingRequests.delete(id)) resolve(null);
+      if (pendingRequests.delete(id)) {
+        // A timed-out compile may still be running. Terminate it and release
+        // every queued request before falling back, rather than duplicating
+        // the same heavy CPU work on the main thread.
+        discardWorker(worker);
+        resolve(null);
+      }
     }, WORKER_TIMEOUT_MS);
     pendingRequests.set(id, outcome => {
       clearTimeout(timer);
@@ -73,6 +94,7 @@ function runInWorker(op: 'zip' | 'folder', payload: Record<string, unknown>): Pr
     } catch {
       pendingRequests.delete(id);
       clearTimeout(timer);
+      discardWorker(worker);
       resolve(null);
     }
   });

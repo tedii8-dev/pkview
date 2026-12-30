@@ -29,6 +29,13 @@ describe('simulation preview visibility + white sliver accent', () => {
     // from the gear SVG, leaving only the inner <circle r="3">.
     expect(html).toContain('<path d="M12.22 2h-.44');
     const css = fs.readFileSync(path.join(__dirname, '../src/app/globals.css'), 'utf8');
+    const cardRule = css.match(/\.visual-simulation-card\s*\{([^}]*)\}/)?.[1] || '';
+    expect(cardRule).not.toMatch(/\bborder\s*:/);
+    expect(cardRule).not.toContain('0 0 0 1px');
+    expect(cardRule).toMatch(/box-shadow:\s*none/);
+    expect(html).not.toContain('border-b border-white/15');
+    const cardClass = html.match(/<div class="([^"]*visual-simulation-card[^"]*)"/)?.[1] || '';
+    expect(cardClass).not.toMatch(/\b(shadow-2xl|ring|border)\b/);
     expect(css).toMatch(/\.visual-simulation-wrapper\s*\{\s*min-height:\s*220px/);
     expect(css).toMatch(/\.visual-simulation-stage\s*\{\s*min-height:\s*220px/);
     expect(css).toMatch(/\.visual-simulation-wrapper > \.media-adjust-trigger::after[^}]*background:\s*#ffffff/i);

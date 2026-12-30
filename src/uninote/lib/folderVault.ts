@@ -25,12 +25,89 @@ const HANDLE_STORE = 'handles';
 const HANDLE_KEY = 'active';
 const NAME_KEY = 'uninote_folder_vault_name';
 const ID_KEY = 'uninote_folder_vault_id';
+const DISCONNECTED_KEY = 'uninote_folder_vault_disconnected';
 const MAX_LISTED_FILES = 10_000;
 const MAX_LISTED_DEPTH = 12;
 
 let activeSelection: FolderVaultSelection | null = null;
 let operationQueue: Promise<void> = Promise.resolve();
 let handleDatabase: Promise<IDBDatabase> | null = null;
+let disconnectInFlight: Promise<void> | null = null;
+let folderLifecycleGeneration = 0;
+const disconnectListeners = new Set<() => void>();
+const folderVaultListeners = new Set<() => void>();
+const retiredRoots = new WeakSet<object>();
+const pendingActivationRoots = new Set<object>();
+const pendingActivations = new Set<Promise<unknown>>();
+const rootGenerations = new WeakMap<object, number>();
+const disconnectedVaultIds = new Set<string>();
+
+/** Local persistence uses this to move unsent folder writes to browser storage. */
+export function subscribeFolderVaultDisconnect(listener: () => void): () => void {
+  disconnectListeners.add(listener);
+  return () => { disconnectListeners.delete(listener); };
+}
+
+/** Subscribe to both activation and disconnection for reactive vault UI. */
+export function subscribeFolderVault(listener: () => void): () => void {
+  folderVaultListeners.add(listener);
+  return () => { folderVaultListeners.delete(listener); };
+}
+
+function notifyFolderVaultChange(): void {
+  for (const listener of folderVaultListeners) {
+    try { listener(); } catch { /* A UI listener must not block storage lifecycle work. */ }
+  }
+}
+
+function notifyDisconnectListeners(): void {
+  for (const listener of disconnectListeners) {
+    try { listener(); } catch { /* One storage listener must not block a lifecycle change. */ }
+  }
+}
+
+function rootGeneration(root: FolderDirectory): number {
+  return rootGenerations.get(root) || 0;
+}
+
+function retireRoot(root: FolderDirectory): void {
+  retiredRoots.add(root);
+  rootGenerations.set(root, rootGeneration(root) + 1);
+}
+
+function reviveRoot(root: FolderDirectory): void {
+  retiredRoots.delete(root);
+  // Invalidate operations captured before a reconnect as well as operations
+  // captured while the folder was disconnected.
+  rootGenerations.set(root, rootGeneration(root) + 1);
+}
+
+function disconnectedError(): Error {
+  const error = new Error('The folder vault was disconnected. Browser storage is unchanged.');
+  error.name = 'FolderVaultDisconnectedError';
+  return error;
+}
+
+function assertRootOperation(root: FolderDirectory, generation: number): void {
+  if (retiredRoots.has(root) || rootGeneration(root) !== generation) throw disconnectedError();
+}
+
+function rememberDisconnected(vaultId: string): void {
+  disconnectedVaultIds.add(vaultId);
+  try { localStorage.setItem(DISCONNECTED_KEY, vaultId); } catch { /* IndexedDB handle deletion is the fallback. */ }
+}
+
+function clearDisconnected(vaultId: string): void {
+  disconnectedVaultIds.delete(vaultId);
+  try {
+    if (localStorage.getItem(DISCONNECTED_KEY) === vaultId) localStorage.removeItem(DISCONNECTED_KEY);
+  } catch { /* noop */ }
+}
+
+function isDisconnected(vaultId: string): boolean {
+  if (disconnectedVaultIds.has(vaultId)) return true;
+  try { return localStorage.getItem(DISCONNECTED_KEY) === vaultId; } catch { return false; }
+}
 
 export function isFolderVaultSupported(): boolean {
   return typeof window !== 'undefined' && typeof (window as any).showDirectoryPicker === 'function';
@@ -102,8 +179,17 @@ async function getSavedHandle(): Promise<FolderDirectory | null> {
   } catch { return null; }
 }
 
-function enqueueFolderOperation<T>(operation: () => Promise<T>): Promise<T> {
-  const result = operationQueue.then(operation, operation);
+function enqueueFolderOperation<T>(operation: () => Promise<T>, root?: FolderDirectory): Promise<T> {
+  const generation = root ? rootGeneration(root) : null;
+  // Once disconnect starts, no new operation may be added to the old root's
+  // drain barrier. Already queued operations are invalidated by the generation
+  // check when they reach the front of the queue.
+  if (root && retiredRoots.has(root)) return Promise.reject(disconnectedError());
+  const run = () => {
+    if (root && generation !== null) assertRootOperation(root, generation);
+    return operation();
+  };
+  const result = operationQueue.then(run, run);
   operationQueue = result.then(() => undefined, () => undefined);
   return result;
 }
@@ -184,7 +270,7 @@ export function folderMetadataPath(kind: 'media' | 'visuals', id: string): strin
 }
 
 export async function writeFolderJson(root: FolderDirectory, path: string, value: unknown): Promise<void> {
-  return enqueueFolderOperation(() => writeFileUnqueued(root, path, JSON.stringify(value)));
+  return enqueueFolderOperation(() => writeFileUnqueued(root, path, JSON.stringify(value)), root);
 }
 
 export async function readFolderJson<T>(root: FolderDirectory, path: string): Promise<T | null> {
@@ -206,19 +292,19 @@ export async function updateFolderJson<T>(
     const next = updater(current);
     await writeFileUnqueued(root, path, JSON.stringify(next));
     return next;
-  });
+  }, root);
 }
 
 export async function writeFolderText(root: FolderDirectory, path: string, value: string): Promise<void> {
-  return enqueueFolderOperation(() => writeFileUnqueued(root, path, value));
+  return enqueueFolderOperation(() => writeFileUnqueued(root, path, value), root);
 }
 
 export async function writeFolderBlob(root: FolderDirectory, path: string, blob: Blob): Promise<void> {
-  return enqueueFolderOperation(() => writeFileUnqueued(root, path, blob));
+  return enqueueFolderOperation(() => writeFileUnqueued(root, path, blob), root);
 }
 
 export async function removeFolderFile(root: FolderDirectory, path: string): Promise<void> {
-  return enqueueFolderOperation(() => removeFileUnqueued(root, path));
+  return enqueueFolderOperation(() => removeFileUnqueued(root, path), root);
 }
 
 export async function readFolderBlob(root: FolderDirectory, path: string, mime?: string): Promise<Blob | null> {
@@ -269,10 +355,14 @@ function validManifest(value: unknown): value is FolderManifest {
  * A different existing vault is refused rather than overwritten. A new folder
  * may contain unrelated files; only its dedicated subfolder is used.
  */
-export async function activateFolderVault(selected: FolderDirectory): Promise<FolderVaultSelection> {
+async function activateFolderVaultInternal(selected: FolderDirectory): Promise<FolderVaultSelection> {
   if (!selected) throw new Error('No folder was selected.');
+  if (disconnectInFlight) await disconnectInFlight;
+  const activationGeneration = folderLifecycleGeneration;
   await ensureReadWritePermission(selected);
   const root = await selected.getDirectoryHandle(FOLDER_VAULT_DIRECTORY, { create: true });
+  pendingActivationRoots.add(root);
+  try {
   await ensureReadWritePermission(root);
   const existingRaw = await readFolderText(root, FOLDER_VAULT_MANIFEST);
   let existing: unknown = null;
@@ -292,18 +382,50 @@ export async function activateFolderVault(selected: FolderDirectory): Promise<Fo
   } else {
     vaultId = newVaultId();
   }
+  // A disconnect or newer activation may have won while permission/manifest
+  // reads were pending. Do not revive a retired root after that newer state.
+  if (activationGeneration !== folderLifecycleGeneration) throw disconnectedError();
+  // A reconnect gets a fresh operation generation. Re-selecting an already
+  // active root must not invalidate its own in-flight writes.
+  if (retiredRoots.has(root) || previous?.root !== root) reviveRoot(root);
   const selection: FolderVaultSelection = { parent: selected, root, name: selected.name || 'Local folder', vaultId };
-  activeSelection = selection;
-  rememberIdentity(selection.name, vaultId);
-  await saveHandle(selected);
   try {
+    if (activationGeneration !== folderLifecycleGeneration) throw disconnectedError();
     const manifest: FolderManifest = { format: 'pk-note-folder-vault', version: 1, vaultId, updatedAt: Date.now() };
     await writeFolderJson(root, FOLDER_VAULT_MANIFEST, manifest);
+    // Do not replace the saved handle/identity until the manifest is safely
+    // written; a failed activation leaves the previous vault untouched.
+    rememberIdentity(selection.name, vaultId);
+    await saveHandle(selected);
+    if (activationGeneration !== folderLifecycleGeneration || retiredRoots.has(root)) throw disconnectedError();
+    folderLifecycleGeneration++;
+    if (previous && previous.root !== root) {
+      retireRoot(previous.root);
+      notifyDisconnectListeners();
+    }
+    activeSelection = selection;
+    clearDisconnected(vaultId);
+    notifyFolderVaultChange();
     return selection;
   } catch (error) {
-    activeSelection = previous;
+    // A newer disconnect/activation owns the current selection. Never restore
+    // an older selection over that newer lifecycle state.
+    if (activationGeneration === folderLifecycleGeneration) {
+      activeSelection = previous;
+      if (!previous) retireRoot(root);
+    }
     throw error;
   }
+  } finally {
+    pendingActivationRoots.delete(root);
+  }
+}
+
+export function activateFolderVault(selected: FolderDirectory): Promise<FolderVaultSelection> {
+  const run = activateFolderVaultInternal(selected);
+  pendingActivations.add(run);
+  void run.finally(() => { pendingActivations.delete(run); }).catch(() => undefined);
+  return run;
 }
 
 /** Pick and activate a folder. Pass an already-created picker promise when possible. */
@@ -315,6 +437,8 @@ export async function pickFolderVault(picker?: Promise<FolderDirectory>): Promis
 /** Restore only when permission is already granted; never prompt during startup. */
 export async function restoreFolderVault(): Promise<FolderVaultSelection | null> {
   if (activeSelection) return activeSelection;
+  if (disconnectInFlight) await disconnectInFlight;
+  const restorationGeneration = folderLifecycleGeneration;
   const saved = await getSavedHandle();
   if (!saved) return null;
   try {
@@ -324,24 +448,68 @@ export async function restoreFolderVault(): Promise<FolderVaultSelection | null>
     }
     const root = await saved.getDirectoryHandle(FOLDER_VAULT_DIRECTORY, { create: false });
     const manifest = await readFolderJson<unknown>(root, FOLDER_VAULT_MANIFEST);
-    if (!validManifest(manifest)) return null;
+    if (restorationGeneration !== folderLifecycleGeneration || !validManifest(manifest) || isDisconnected(manifest.vaultId)) return null;
+    if (retiredRoots.has(root)) reviveRoot(root);
     activeSelection = { parent: saved, root, name: saved.name || getSavedFolderVaultName() || 'Local folder', vaultId: manifest.vaultId };
     rememberIdentity(activeSelection.name, manifest.vaultId);
+    notifyFolderVaultChange();
     return activeSelection;
   } catch { return null; }
 }
 
-/** Forget the saved handle without deleting the user's folder or files. */
-export async function clearFolderVault(): Promise<void> {
+/**
+ * Disconnect the folder vault: forget the saved handle (permission) without
+ * deleting the user's folder or files. The vault name/ID are deliberately
+ * kept so the same folder can be reconnected later (the "different vault"
+ * guard in activateFolderVault still refuses a genuinely different vault)
+ * and so the UI can explain the disconnected state. Browser storage is
+ * unaffected and keeps every value.
+ */
+export function clearFolderVault(): Promise<void> {
+  if (disconnectInFlight) return disconnectInFlight;
+  folderLifecycleGeneration++;
+  const selection = activeSelection;
+  const vaultId = selection?.vaultId || getSavedFolderVaultId();
+  if (vaultId) rememberDisconnected(vaultId);
+  if (selection) retireRoot(selection.root);
+  for (const root of pendingActivationRoots) {
+    if (root !== selection?.root) retireRoot(root);
+  }
+  // Stop new folder writes immediately. The old root remains referenced only
+  // by operations that were already queued, which are drained below.
   activeSelection = null;
-  try { localStorage.removeItem(NAME_KEY); localStorage.removeItem(ID_KEY); } catch { /* noop */ }
-  try {
-    const db = await openHandleDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(HANDLE_STORE, 'readwrite');
-      tx.objectStore(HANDLE_STORE).delete(HANDLE_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = tx.onabort = () => reject(tx.error);
-    });
-  } catch { /* noop */ }
+  notifyFolderVaultChange();
+  notifyDisconnectListeners();
+  const activationsToDrain = [...pendingActivations];
+  const run = (async () => {
+    // Activations that started before disconnect may save a handle while they
+    // settle. Wait for them before deleting it; later activations await this
+    // disconnect instead of joining this drain set.
+    await Promise.allSettled(activationsToDrain);
+    // operationQueue always resolves after settling, even when an invalidated
+    // operation rejects. No folder file is deleted by this disconnect path.
+    await operationQueue;
+    if (activeSelection) {
+      retireRoot(activeSelection.root);
+      activeSelection = null;
+      notifyFolderVaultChange();
+      notifyDisconnectListeners();
+    }
+    const settledVaultId = getSavedFolderVaultId();
+    if (settledVaultId) rememberDisconnected(settledVaultId);
+    try {
+      const db = await openHandleDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(HANDLE_STORE, 'readwrite');
+        tx.objectStore(HANDLE_STORE).delete(HANDLE_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+    } catch { /* The persistent disconnected marker prevents automatic restore. */ }
+  })();
+  disconnectInFlight = run;
+  void run.finally(() => {
+    if (disconnectInFlight === run) disconnectInFlight = null;
+  }).catch(() => undefined);
+  return run;
 }
