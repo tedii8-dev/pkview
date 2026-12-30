@@ -1,11 +1,12 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearCloudWarning,
   getCloudWarning,
+  subscribeCloudStatus,
   getCloudWarningKind,
   setCloudWarning,
 } from '../src/uninote/lib/cloudStatus';
-import { hasConflictBackups } from '../src/uninote/lib/cloudSync';
+import { acknowledgeConflictBackups, hasConflictBackups } from '../src/uninote/lib/cloudSync';
 
 describe('cloud warning recovery', () => {
   beforeEach(() => setCloudWarning(null));
@@ -33,5 +34,28 @@ describe('cloud warning recovery', () => {
     expect(hasConflictBackups('[]')).toBe(false);
     expect(hasConflictBackups('[{"kind":"notes"}]')).toBe(true);
     expect(hasConflictBackups('not-json')).toBe(true);
+  });
+
+  it('retains acknowledged backups without keeping the warning active', () => {
+    const raw = JSON.stringify([{ kind: 'notes', original: { id: 'n1' }, cloud: { id: 'n1', title: 'cloud' } }]);
+    const acknowledged = acknowledgeConflictBackups(raw, 123);
+    expect(hasConflictBackups(acknowledged)).toBe(false);
+    expect(JSON.parse(acknowledged)[0]).toMatchObject({ acknowledgedAt: 123, original: { id: 'n1' }, cloud: { id: 'n1', title: 'cloud' } });
+    expect(acknowledgeConflictBackups(acknowledged, 456)).toBe(acknowledged);
+  });
+
+  it('preserves a malformed legacy backup when it is acknowledged', () => {
+    const acknowledged = acknowledgeConflictBackups('not-json', 123);
+    expect(hasConflictBackups(acknowledged)).toBe(false);
+    expect(JSON.parse(acknowledged)[0].legacyBackup).toBe('not-json');
+  });
+
+  it('does not notify listeners repeatedly for the same retry warning', () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeCloudStatus(listener);
+    setCloudWarning('Same conflict', 'conflict');
+    setCloudWarning('Same conflict', 'conflict');
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribe();
   });
 });

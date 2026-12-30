@@ -12,8 +12,12 @@ export const subscribeCloudStatus = (listener: () => void) => {
 };
 
 export const setCloudWarning = (message: string | null, kind: CloudWarningKind = 'other') => {
+  const nextKind = message ? kind : null;
+  // Repeated retry acknowledgements are idempotent. Avoid notifying React (and
+  // restarting warning-driven work) when the same state is already visible.
+  if (warning === message && warningKind === nextKind) return;
   warning = message;
-  warningKind = message ? kind : null;
+  warningKind = nextKind;
   listeners.forEach(listener => listener());
 };
 

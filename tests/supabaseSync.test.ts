@@ -104,7 +104,7 @@ import { registerLocalBlob } from '../src/uninote/utils/mediaStore';
 import { renderContent } from '../src/uninote/lib/renderContent';
 import { createVaultBackup, planVaultImport } from '../src/uninote/lib/vaultBackup';
 import { buildVisualMarker, prepareVisualBlob } from '../src/uninote/lib/visualMarker';
-import { writeLocalValue } from '../src/uninote/lib/localPersistence';
+import { readLocalValue, writeLocalValue } from '../src/uninote/lib/localPersistence';
 import { getCloudWarning, setCloudWarning } from '../src/uninote/lib/cloudStatus';
 
 const uid = 'user-1';
@@ -164,6 +164,90 @@ describe('Supabase backend (Phase 1 + 2)', () => {
     tables.notes[0].title = 'Newer from other device';
     await sync.saveNoteDirect(uid, { ...note, title: 'Stale' });
     expect((await sync.getAllNotes(uid)).find(n => n.id === note.id)?.title).toBe('Newer from other device');
+  });
+
+  it('does not flag normalization-only note differences as conflicts', async () => {
+    writeLocalValue(`uninote_conflicts_${uid}`, '[]');
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    const note = await sync.saveNoteDirect(uid, {
+      id: 'note_normalized', folderId: '', title: 'Normalized note', sections: [], createdAt: undefined,
+    } as any);
+    expect(note.folderId).toBe('general');
+    expect(getCloudWarning()).toBeNull();
+    expect(JSON.parse(readLocalValue(`uninote_conflicts_${uid}`) || '[]')).toEqual([]);
+
+    await sync.saveNoteDirect(uid, { ...note, title: 'Edited normalized note' });
+    expect(getCloudWarning()).toBeNull();
+    expect(JSON.parse(readLocalValue(`uninote_conflicts_${uid}`) || '[]')).toEqual([]);
+  });
+
+  it('keeps cloud data when a cloud version is malformed', async () => {
+    writeLocalValue(`uninote_conflicts_${uid}`, '[]');
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    const note = await sync.createNote(uid, 'general', 'Cloud version to preserve', [
+      { id: 's1', title: 'Intro', content: 'cloud' },
+    ]);
+    tables.notes.find(row => row.id === note.id)!.updated_at = 'not-a-timestamp';
+
+    const kept = await sync.saveNoteDirect(uid, { ...note, title: 'Attempted local edit' });
+    expect(kept.title).toBe('Attempted local edit');
+    expect(tables.notes.find(row => row.id === note.id)?.title).toBe('Cloud version to preserve');
+    expect(JSON.parse(readLocalValue(`uninote_outbox_${uid}`) || '[]')).toHaveLength(1);
+    expect(JSON.parse(readLocalValue(`uninote_conflicts_${uid}`) || '[]')).toEqual([]);
+    // The malformed row is not a conflict to acknowledge: keep the attempted
+    // write pending for repair instead of discarding it.
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+  });
+
+  it('archives a legacy timestamp-only conflict backup during retry', async () => {
+    const original = {
+      id: 'note_legacy_conflict', folderId: 'general', title: 'Same note',
+      sections: [{ id: 's1', title: 'Intro', content: 'same' }], createdAt: 100, updatedAt: 200,
+    };
+    const cloud = { ...original, createdAt: 101, updatedAt: 201 };
+    writeLocalValue(`uninote_conflicts_${uid}`, JSON.stringify([{ kind: 'notes', original, cloud, recordedAt: 1 }]));
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_receipts_${uid}`, '{}');
+    setCloudWarning('A newer cloud version or deletion was kept. Download the conflict backup to recover your attempted edit.', 'conflict');
+
+    await sync.retryAccountSync(uid);
+
+    const records = JSON.parse(readLocalValue(`uninote_conflicts_${uid}`) || '[]');
+    expect(records).toHaveLength(1);
+    expect(records[0].resolvedAt).toEqual(expect.any(Number));
+    expect(records[0].original).toEqual(original);
+    expect(records[0].cloud).toEqual(cloud);
+    expect(getCloudWarning()).toBeNull();
+  });
+
+  it('preserves a real cloud conflict through retry and backup acknowledgement', async () => {
+    writeLocalValue(`uninote_conflicts_${uid}`, '[]');
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    const note = await sync.createNote(uid, 'general', 'Original cloud note', [
+      { id: 's1', title: 'Intro', content: 'cloud' },
+    ]);
+    const attempted = { ...note, title: 'Attempted edit' };
+    tables.notes[0].updated_at = Date.now() + 120_000;
+    tables.notes[0].title = 'Newer cloud version';
+
+    const kept = await sync.saveNoteDirect(uid, attempted);
+    expect(kept.title).toBe('Newer cloud version');
+    const conflictKey = `uninote_conflicts_${uid}`;
+    const backups = JSON.parse(readLocalValue(conflictKey) || '[]');
+    expect(backups).toHaveLength(1);
+    expect(backups[0].original.title).toBe('Attempted edit');
+    expect(backups[0].cloud.title).toBe('Newer cloud version');
+    expect(JSON.parse(readLocalValue(`uninote_outbox_${uid}`) || '[]')).toEqual([]);
+    expect(getCloudWarning()).toBe('A newer cloud version or deletion was kept. Download the conflict backup to recover your attempted edit.');
+
+    await sync.retryAccountSync(uid);
+    expect(JSON.parse(readLocalValue(conflictKey) || '[]')).toHaveLength(1);
+    expect(sync.acknowledgeConflictBackups(uid)).toBe(true);
+    expect(getCloudWarning()).toBeNull();
+    await sync.retryAccountSync(uid);
+    expect(getCloudWarning()).toBeNull();
+    expect(JSON.parse(readLocalValue(conflictKey) || '[]')).toHaveLength(1);
   });
 
   it('promotes image AND visual blobs to Supabase Storage and reports health', async () => {

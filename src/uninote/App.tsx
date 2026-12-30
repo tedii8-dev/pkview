@@ -7,7 +7,7 @@ import { getPwaState, subscribePwa, installPwa, applyPwaUpdate } from './lib/pwa
 import { getMediaReferences } from './lib/mediaPromotion';
 import { listTrash, addToTrash, removeFromTrash, takeFromTrash, isNoteDeleted, markNoteDeleted, type TrashEntry } from './lib/trash';
 import { authTransitionGuard, hasConflictBackups } from './lib/cloudSync';
-import { getCloudWarning, subscribeCloudStatus, setCloudWarning, clearCloudWarning } from './lib/cloudStatus';
+import { getCloudWarning, getCloudWarningKind, subscribeCloudStatus, setCloudWarning, clearCloudWarning } from './lib/cloudStatus';
 import { readLocalValue } from './lib/localPersistence';
 import { useMediaRevision } from './hooks/useMediaRevision';
 import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPendingWrites, hasPendingLocalWrites, flush } from './lib/localPersistence';
@@ -24,7 +24,7 @@ import {
   getSupabaseAuth, observeAuth, signInWithEmail, signUpWithEmail, completeRedirectSignIn, logout, retryAccountSync,
   createFolder, renameFolder, deleteFolderRecursive, getAllFolders, uploadVaultBlob, uploadVaultVisual,
   getAllNotes, createNote, updateNote, deleteNote, subscribeFolders, subscribeNotes,
-  uploadImageFile, saveNoteDirect, saveFolderDirect, stageNoteForSync, stageFolderForSync, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote, permanentlyDeleteNote,
+  uploadImageFile, saveNoteDirect, saveFolderDirect, stageNoteForSync, stageFolderForSync, registerUserDoc, getTimestampMs, checkMediaHealth, fetchVaultBlobFromCloud, pendingMediaUploads, restoreDeletedNote, permanentlyDeleteNote, acknowledgeConflictBackups,
   type AuthUser, type Folder, type Note, type NoteSection,
 } from './supabase';
 import {
@@ -141,6 +141,7 @@ export default function App() {
   const [isExporting, setIsExporting] = useState(false);
   const [importWarning, setImportWarning] = useState<string | null>(null);
   const cloudWarning = React.useSyncExternalStore(subscribeCloudStatus, getCloudWarning, () => null);
+  const cloudWarningKind = React.useSyncExternalStore(subscribeCloudStatus, getCloudWarningKind, () => null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -766,14 +767,17 @@ export default function App() {
     return () => window.removeEventListener('online', onOnline);
   }, [reconnectAccount]);
   useEffect(() => {
-    if (!cloudWarning) return;
+    if (!cloudWarning || cloudWarningKind === 'conflict') return;
+    // A conflict is a user-resolution state, not a connectivity poll. Retrying
+    // an empty outbox must not repeatedly reissue the same warning forever;
+    // Retry cloud sync and online/auth events still remain available.
     const timer = setInterval(() => {
       const uid = accountUidRef.current;
       if (!uid) return;
       void reconnectAccount(uid);
     }, 30000);
     return () => clearInterval(timer);
-  }, [cloudWarning, reconnectAccount]);
+  }, [cloudWarning, cloudWarningKind, reconnectAccount]);
   useEffect(() => { if (storageWarning) showToast(storageWarning, 'error'); }, [storageWarning, showToast]);
 
   // Back/forward restores the requested local note without allowing the outgoing
@@ -1063,6 +1067,25 @@ export default function App() {
       setIsAuthModalOpen(true);
     } catch {
       setError('Sign-out failed. You are still signed in; please retry before switching accounts.');
+    }
+  };
+
+  const handleDownloadConflictBackup = () => {
+    if (!user) return;
+    const key = `uninote_conflicts_${user.uid}`;
+    const raw = readLocalValue(key);
+    if (!hasConflictBackups(raw)) return;
+    try {
+      downloadFile(raw || '[]', 'uninote-conflict-backup.json', 'application/json');
+    } catch {
+      showToast('Could not download the conflict backup. Your local data and cloud data are unchanged; try again.', 'error');
+      return;
+    }
+    try {
+      acknowledgeConflictBackups(user.uid);
+      showToast('Conflict backup downloaded. Both the attempted edit and the cloud version are preserved in the file.', 'success');
+    } catch {
+      showToast('The backup was downloaded, but its warning could not be acknowledged. Your recovery copy is still available; try again.', 'error');
     }
   };
 
@@ -2009,9 +2032,7 @@ export default function App() {
             {importWarning && <div role="alert" className="my-3 p-3 rounded-xl border border-amber-500 text-sm">{importWarning}<button className="ml-3 underline" onClick={() => setImportWarning(null)}>Dismiss</button></div>}
             {cloudWarning && user && <div role="alert" className="my-3 p-4 rounded-xl bg-amber-500/15 border border-amber-500 text-text text-sm">
               {cloudWarning} <button className="ml-3 underline" onClick={() => { void handleSyncLocalToCloud(); }}>Retry cloud sync</button>
-              {hasConflictBackups(readLocalValue(`uninote_conflicts_${user.uid}`)) && <button className="ml-3 underline" onClick={() => {
-                                downloadFile(readLocalValue(`uninote_conflicts_${user.uid}`) || '[]', 'uninote-conflict-backup.json', 'application/json');
-              }}>Download conflict backup</button>}
+              {hasConflictBackups(readLocalValue(`uninote_conflicts_${user.uid}`)) && <button className="ml-3 underline" onClick={handleDownloadConflictBackup}>Download conflict backup</button>}
             </div>}
             {pendingMediaWrites > 0 && <div role="status" className="my-3 p-3 rounded-xl bg-accent/10 text-text text-sm">Saving image locally… Wait before closing this tab.</div>}
             {storageWarning && (

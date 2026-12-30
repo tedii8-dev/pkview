@@ -224,6 +224,8 @@ describe('Sync & auth hardening', () => {
     expect(mergeVersions([restored], [newerDelete])).toEqual([]);
     const ordinaryEdit = { ...restored, restoreRequested: undefined } as Note;
     expect(mergeVersions([ordinaryEdit], [tombstone])).toEqual([]);
+    const epochDelete = { ...tombstone, updatedAt: 0, deletedAt: 0 } as Note;
+    expect(mergeVersions([{ ...tombstone, deletedAt: undefined }], [epochDelete])).toEqual([]);
   });
 
   it('deletes a known folder subtree locally offline and replays tombstones', async () => {

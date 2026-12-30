@@ -12,7 +12,7 @@
  */
 import type { User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { getSupabase, isSupabaseConfigured } from './lib/supabaseClient';
-import { createAccountSync } from './lib/accountSync';
+import { accountItemsConflict, createAccountSync, type AccountCommitOutcome } from './lib/accountSync';
 import { createWriteQueue, mergeVersions, timestampMs, version } from './lib/cloudSync';
 import { mapWithConcurrency } from './lib/concurrency';
 import { readLocalValue, writeLocalValue } from './lib/localPersistence';
@@ -213,11 +213,11 @@ export const registerUserDoc = async (..._args: any[]): Promise<boolean> => true
 
 type FolderRow = {
   id: string; user_id: string; name: string; parent_id: string | null; level: number;
-  created_at: number | string; updated_at: number | string; deleted_at: number | null;
+  created_at: number | string; updated_at: number | string; deleted_at: number | string | null;
 };
 type NoteRow = {
   id: string; user_id: string; folder_id: string; title: string; sections: NoteSection[];
-  created_at: number | string; updated_at: number | string; deleted_at: number | null;
+  created_at: number | string; updated_at: number | string; deleted_at: number | string | null;
 };
 type MediaRow = {
   user_id: string; id: string; filename: string | null; mime: string; size: number;
@@ -225,19 +225,42 @@ type MediaRow = {
   kind?: string | null; source_kind?: string | null; title?: string | null;
 };
 
-const num = (value: any): number => {
-  const parsed = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(parsed) ? parsed : Date.now();
+/** Convert bigint milliseconds (including PostgREST string output), ISO dates,
+ * and legacy Firestore values without inventing a fresh version on a read. */
+const num = (value: any, fallback = 0): number => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (value instanceof Date) {
+    const parsed = value.getTime();
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const text = value.trim();
+    const numeric = Number(text);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(text);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof value?.toMillis === 'function') return num(value.toMillis(), fallback);
+  if (typeof value?.seconds === 'number') return value.seconds * 1000 + (value.nanoseconds || 0) / 1e6;
+  return fallback;
+};
+
+// A malformed cloud version must never look older than a valid local edit and
+// get overwritten. Fail before the upsert and leave the durable outbox intact.
+const cloudNum = (value: any): number => {
+  const parsed = num(value, Number.NaN);
+  if (!Number.isFinite(parsed)) throw new Error('Cloud row has an invalid timestamp; local changes remain staged.');
+  return parsed;
 };
 
 const folderFromRow = (row: FolderRow): Folder => ({
   id: row.id,
   name: row.name,
   parentId: row.parent_id || null,
-  level: num(row.level),
-  createdAt: num(row.created_at),
-  updatedAt: num(row.updated_at),
-  ...(row.deleted_at != null ? { deletedAt: num(row.deleted_at) } : {}),
+  level: num(row.level, 1),
+  createdAt: cloudNum(row.created_at),
+  updatedAt: cloudNum(row.updated_at),
+  ...(row.deleted_at != null ? { deletedAt: cloudNum(row.deleted_at) } : {}),
 });
 
 const folderToRow = (uid: string, folder: Folder) => ({
@@ -246,8 +269,8 @@ const folderToRow = (uid: string, folder: Folder) => ({
   name: (folder.name.trim() || 'Untitled Folder').slice(0, 200),
   parent_id: folder.parentId || null,
   level: folder.level || 1,
-  created_at: num(folder.createdAt),
-  updated_at: num(folder.updatedAt || folder.createdAt),
+  created_at: num(folder.createdAt, num(folder.updatedAt)),
+  updated_at: num(folder.updatedAt, num(folder.createdAt)),
   deleted_at: folder.deletedAt != null ? num(folder.deletedAt) : null,
 });
 
@@ -256,9 +279,9 @@ const noteFromRow = (row: NoteRow): Note => ({
   folderId: row.folder_id || 'general',
   title: row.title || 'Untitled Note',
   sections: Array.isArray(row.sections) && row.sections.length ? row.sections : [{ id: 's1', title: 'Introduction', content: '' }],
-  createdAt: num(row.created_at),
-  updatedAt: num(row.updated_at),
-  ...(row.deleted_at != null ? { deletedAt: num(row.deleted_at) } : {}),
+  createdAt: cloudNum(row.created_at),
+  updatedAt: cloudNum(row.updated_at),
+  ...(row.deleted_at != null ? { deletedAt: cloudNum(row.deleted_at) } : {}),
 });
 
 const noteToRow = (uid: string, note: Note) => ({
@@ -267,8 +290,8 @@ const noteToRow = (uid: string, note: Note) => ({
   folder_id: note.folderId || 'general',
   title: (note.title || 'Untitled Note').slice(0, 300),
   sections: note.sections || [],
-  created_at: num(note.createdAt),
-  updated_at: num(note.updatedAt || note.createdAt),
+  created_at: num(note.createdAt, num(note.updatedAt)),
+  updated_at: num(note.updatedAt, num(note.createdAt)),
   deleted_at: note.deletedAt != null ? num(note.deletedAt) : null,
 });
 
@@ -292,6 +315,73 @@ type Item = Note | Folder;
 
 /* ---------------------- Account sync + outbox ---------------------- */
 
+const commitAccount = async (uid: string, kind: Kind, data: Item): Promise<AccountCommitOutcome> => {
+  assertOwner(uid);
+  const table = kind;
+  const sb = getSupabase();
+  // A permanent delete is a distinct durable outbox operation. Do not turn
+  // it into an upsert (which would leave a restorable cloud tombstone).
+  if (kind === 'notes' && (data as Note).permanentDeleteRequested) {
+    const { error: deleteErr } = await sb.from('notes').delete().eq('id', data.id).eq('user_id', uid);
+    check(deleteErr, 'Permanently delete note');
+    return { data: { ...data, deletedAt: (data as Note).deletedAt || Date.now() } as Note, conflict: false };
+  }
+  const { data: remoteRow, error: readErr } = await sb
+    .from(table).select('*').eq('id', data.id).eq('user_id', uid).maybeSingle();
+  check(readErr, `Read ${kind}`);
+  const remote = remoteRow ? (kind === 'notes' ? noteFromRow(remoteRow as NoteRow) : folderFromRow(remoteRow as FolderRow)) : null;
+  const row = kind === 'notes' ? noteToRow(uid, data as Note) : folderToRow(uid, data as Folder);
+  const intended = kind === 'notes'
+    ? noteFromRow({ ...row } as NoteRow)
+    : folderFromRow({ ...row } as FolderRow);
+  // Conflict rule matches the former Firestore transaction: tombstones and
+  // newer cloud versions are never overwritten by stale local edits. The
+  // explicit restore marker is the only exception for clearing a tombstone.
+  const restoring = kind === 'notes' && Boolean((data as Note).restoreRequested) && data.deletedAt == null;
+  if (remote && ((remote.deletedAt != null && !restoring)
+    || (version(remote) > version(data) && !(restoring && remote.deletedAt != null)))) {
+    // The guard, rather than a JSON timestamp comparison, knows that cloud
+    // won. Compare normalized rows so timestamp-only responses, client flags,
+    // and default section handling are not false conflicts.
+    return { data: remote, conflict: accountItemsConflict(remote, intended) };
+  }
+  if (kind === 'notes') {
+    const { data: savedRow, error: writeErr } = await sb.from('notes').upsert(row as ReturnType<typeof noteToRow>, { onConflict: 'id' }).select('*').single();
+    check(writeErr, 'Save notes');
+    const saved = noteFromRow(savedRow as NoteRow);
+    // Also guard a concurrent write after the read. Compare against the same
+    // normalized representation so empty-section/default handling is not a
+    // false conflict.
+    return { data: saved, conflict: accountItemsConflict(saved, intended) };
+  }
+  const { data: savedRow, error: writeErr } = await sb.from('folders').upsert(row as ReturnType<typeof folderToRow>, { onConflict: 'id' }).select('*').single();
+  check(writeErr, 'Save folders');
+  const saved = folderFromRow(savedRow as FolderRow);
+  return { data: saved, conflict: accountItemsConflict(saved, intended) };
+};
+
+const isConflictBackupResolved = (uid: string, record: any): boolean => {
+  if (!record || (record.kind !== 'notes' && record.kind !== 'folders')) return false;
+  const original = record.original;
+  const cloud = record.cloud;
+  if (!original || !cloud || typeof original.id !== 'string' || original.id !== cloud.id) return false;
+  if (record.kind === 'notes') {
+    const validSections = (sections: any) => Array.isArray(sections)
+      && sections.every((section: any) => section && typeof section === 'object' && typeof section.content === 'string');
+    if (typeof original.title !== 'string' || typeof cloud.title !== 'string'
+      || !validSections(original.sections) || !validSections(cloud.sections)) return false;
+    const originalRow = noteToRow(uid, original as Note);
+    const cloudRow = noteToRow(uid, cloud as Note);
+    return !accountItemsConflict(noteFromRow(cloudRow as NoteRow), noteFromRow(originalRow as NoteRow));
+  }
+  if (typeof original.name !== 'string' || typeof cloud.name !== 'string'
+    || original.parentId != null && typeof original.parentId !== 'string'
+    || cloud.parentId != null && typeof cloud.parentId !== 'string') return false;
+  const originalRow = folderToRow(uid, original as Folder);
+  const cloudRow = folderToRow(uid, cloud as Folder);
+  return !accountItemsConflict(folderFromRow(cloudRow as FolderRow), folderFromRow(originalRow as FolderRow));
+};
+
 const accountSync = createAccountSync({
   read: readLocalValue,
   write: writeLocalValue,
@@ -304,7 +394,7 @@ const accountSync = createAccountSync({
     } else clearCloudWarning(kind);
   },
   async prepare(uid, kind, data) {
-    if (kind === 'notes' && !data.deletedAt) {
+    if (kind === 'notes' && data.deletedAt == null) {
       // Sanitize inline data URLs into durable local blobs BEFORE committing
       // the note, but never await large cloud blob uploads inside the note
       // write lane: a 40 MB photo would time out the 15 s note commit even
@@ -325,37 +415,9 @@ const accountSync = createAccountSync({
     }
     return data;
   },
-  async commit(uid, kind, data) {
-    assertOwner(uid);
-    const table = kind;
-    const sb = getSupabase();
-    // A permanent delete is a distinct durable outbox operation. Do not turn
-    // it into an upsert (which would leave a restorable cloud tombstone).
-    if (kind === 'notes' && (data as Note).permanentDeleteRequested) {
-      const { error: deleteErr } = await sb.from('notes').delete().eq('id', data.id).eq('user_id', uid);
-      check(deleteErr, 'Permanently delete note');
-      return { ...data, deletedAt: (data as Note).deletedAt || Date.now() } as Note;
-    }
-    const { data: remoteRow, error: readErr } = await sb
-      .from(table).select('*').eq('id', data.id).eq('user_id', uid).maybeSingle();
-    check(readErr, `Read ${kind}`);
-    const remote = remoteRow ? (kind === 'notes' ? noteFromRow(remoteRow as NoteRow) : folderFromRow(remoteRow as FolderRow)) : null;
-    // Conflict rule matches the former Firestore transaction: tombstones and
-    // newer cloud versions are never overwritten by stale local edits. The
-    // explicit restore marker is the only exception for clearing a tombstone.
-    const restoring = kind === 'notes' && Boolean((data as Note).restoreRequested) && !data.deletedAt;
-    if (remote && ((remote.deletedAt && !restoring)
-      || (version(remote) > version(data) && !(restoring && remote.deletedAt)))) return remote;
-    const row = kind === 'notes' ? noteToRow(uid, data as Note) : folderToRow(uid, data as Folder);
-    if (kind === 'notes') {
-      const { data: savedRow, error: writeErr } = await sb.from('notes').upsert(row as ReturnType<typeof noteToRow>, { onConflict: 'id' }).select('*').single();
-      check(writeErr, 'Save notes');
-      return noteFromRow(savedRow as NoteRow);
-    }
-    const { data: savedRow, error: writeErr } = await sb.from('folders').upsert(row as ReturnType<typeof folderToRow>, { onConflict: 'id' }).select('*').single();
-    check(writeErr, 'Save folders');
-    return folderFromRow(savedRow as FolderRow);
-  },
+  commit: async (uid, kind, data) => (await commitAccount(uid, kind, data as Item)).data,
+  commitWithOutcome: commitAccount,
+  isConflictBackupResolved,
   cache(uid, kind, data) {
     if (kind === 'notes') saveGuestNotes(mergeVersions(loadGuestNotes(uid), [data as Note]), uid);
     else saveGuestFolders(mergeVersions(loadGuestFolders(uid), [data as Folder]), uid);
@@ -364,6 +426,10 @@ const accountSync = createAccountSync({
 const stageWrite = accountSync.stage;
 const commitStaged = accountSync.commit;
 const mergeWithOutbox = accountSync.merge;
+
+/** Acknowledge conflict warnings only after the UI has initiated a download.
+ * The archived original/cloud records are retained for recovery. */
+export const acknowledgeConflictBackups = (uid: string): boolean => accountSync.acknowledgeConflicts(uid);
 
 /** Read the local account snapshot even when the cloud is offline. Pending
  * writes are part of that snapshot; returning only the cache can hide them. */
@@ -518,13 +584,13 @@ const stageNote = (userId: string, note: Note, restore = false): Note => {
     throw new Error('Note was permanently deleted and cannot be restored.');
   }
   if (explicitRestore && !permanentlyDeleted) clearNoteDeletionGuard(userId, note.id);
-  if (!note.deletedAt && !explicitRestore && isNoteDeleted(userId, note.id)) {
+  if (note.deletedAt == null && !explicitRestore && isNoteDeleted(userId, note.id)) {
     throw new Error('Note is deleted. Restore it from Trash before editing.');
   }
   const targetVersion = Math.max(Date.now(), version(note) + 1, (version(existing || note)) + 1);
   // Keep an outstanding offline restore alive across subsequent edits. A new
   // tombstone supersedes it; an explicit restore opts back in.
-  const keepRestore = !note.deletedAt && explicitRestore;
+  const keepRestore = note.deletedAt == null && explicitRestore;
   const data: Note = {
     ...base, title: (note.title || 'Untitled Note').slice(0, 300), updatedAt: targetVersion,
     isLocalOnly: false, isImported: false, ...(keepRestore ? { restoreRequested: true } : {}),
