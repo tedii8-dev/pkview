@@ -360,23 +360,48 @@ const commitAccount = async (uid: string, kind: Kind, data: Item): Promise<Accou
   return { data: saved, conflict: accountItemsConflict(saved, intended) };
 };
 
+const isBackupObject = (value: any): value is Record<string, any> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+// Reconciliation is allowed to ignore timestamp *differences*, but not to
+// guess what a malformed timestamp means. Validate every supplied timestamp
+// before using the row converters' legacy fallbacks; otherwise a bad cloud
+// timestamp could normalize to the same content and incorrectly clear a
+// recovery warning. A missing createdAt/updatedAt pair is valid when the other
+// one supplies the fallback used by noteToRow/folderToRow.
+const validBackupTimestamp = (value: any) => Number.isFinite(num(value, Number.NaN));
+const validBackupVersion = (value: Record<string, any>) => {
+  const hasCreated = value.createdAt != null && value.createdAt !== '';
+  const hasUpdated = value.updatedAt != null && value.updatedAt !== '';
+  return (hasCreated || hasUpdated)
+    && (!hasCreated || validBackupTimestamp(value.createdAt))
+    && (!hasUpdated || validBackupTimestamp(value.updatedAt))
+    && (value.deletedAt == null || validBackupTimestamp(value.deletedAt));
+};
+const validBackupSections = (sections: any) => Array.isArray(sections)
+  && sections.every((section: any) => isBackupObject(section) && typeof section.content === 'string');
+
 const isConflictBackupResolved = (uid: string, record: any): boolean => {
   if (!record || (record.kind !== 'notes' && record.kind !== 'folders')) return false;
   const original = record.original;
   const cloud = record.cloud;
-  if (!original || !cloud || typeof original.id !== 'string' || original.id !== cloud.id) return false;
+  if (!isBackupObject(original) || !isBackupObject(cloud)
+    || typeof original.id !== 'string' || original.id !== cloud.id
+    || !validBackupVersion(original) || !validBackupVersion(cloud)) return false;
   if (record.kind === 'notes') {
-    const validSections = (sections: any) => Array.isArray(sections)
-      && sections.every((section: any) => section && typeof section === 'object' && typeof section.content === 'string');
     if (typeof original.title !== 'string' || typeof cloud.title !== 'string'
-      || !validSections(original.sections) || !validSections(cloud.sections)) return false;
+      || original.folderId != null && typeof original.folderId !== 'string'
+      || cloud.folderId != null && typeof cloud.folderId !== 'string'
+      || !validBackupSections(original.sections) || !validBackupSections(cloud.sections)) return false;
     const originalRow = noteToRow(uid, original as Note);
     const cloudRow = noteToRow(uid, cloud as Note);
     return !accountItemsConflict(noteFromRow(cloudRow as NoteRow), noteFromRow(originalRow as NoteRow));
   }
   if (typeof original.name !== 'string' || typeof cloud.name !== 'string'
     || original.parentId != null && typeof original.parentId !== 'string'
-    || cloud.parentId != null && typeof cloud.parentId !== 'string') return false;
+    || cloud.parentId != null && typeof cloud.parentId !== 'string'
+    || original.level != null && !Number.isFinite(num(original.level, Number.NaN))
+    || cloud.level != null && !Number.isFinite(num(cloud.level, Number.NaN))) return false;
   const originalRow = folderToRow(uid, original as Folder);
   const cloudRow = folderToRow(uid, cloud as Folder);
   return !accountItemsConflict(folderFromRow(cloudRow as FolderRow), folderFromRow(originalRow as FolderRow));

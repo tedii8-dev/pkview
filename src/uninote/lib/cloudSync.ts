@@ -63,7 +63,9 @@ export function hasConflictBackups(raw: string | null): boolean {
     if (Array.isArray(parsed)) {
       return parsed.some(entry => !object(entry) || entry.acknowledgedAt == null && entry.resolvedAt == null);
     }
-    return Boolean(parsed);
+    // Any non-array legacy value is an archive to preserve, including falsy
+    // JSON values. Truthiness would hide values such as null, false, or 0.
+    return true;
   } catch {
     // A malformed non-empty value is safer to surface than to silently hide.
     return true;

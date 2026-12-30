@@ -34,6 +34,11 @@ describe('cloud warning recovery', () => {
     expect(hasConflictBackups('[]')).toBe(false);
     expect(hasConflictBackups('[{"kind":"notes"}]')).toBe(true);
     expect(hasConflictBackups('not-json')).toBe(true);
+    // Falsy JSON legacy values must not disappear without a recovery copy.
+    expect(hasConflictBackups('null')).toBe(true);
+    expect(hasConflictBackups('false')).toBe(true);
+    expect(hasConflictBackups('0')).toBe(true);
+    expect(hasConflictBackups('""')).toBe(true);
   });
 
   it('retains acknowledged backups without keeping the warning active', () => {

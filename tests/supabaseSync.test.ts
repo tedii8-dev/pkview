@@ -221,6 +221,27 @@ describe('Supabase backend (Phase 1 + 2)', () => {
     expect(getCloudWarning()).toBeNull();
   });
 
+  it('keeps malformed legacy backup timestamps active instead of resolving them', async () => {
+    const original = {
+      id: 'note_malformed_legacy_conflict', folderId: 'general', title: 'Same note',
+      sections: [{ id: 's1', title: 'Intro', content: 'same' }], createdAt: 100, updatedAt: 200,
+    };
+    const cloud = { ...original, updatedAt: 'not-a-timestamp' };
+    writeLocalValue(`uninote_conflicts_${uid}`, JSON.stringify([{ kind: 'notes', original, cloud, recordedAt: 1 }]));
+    writeLocalValue(`uninote_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_outbox_${uid}`, '[]');
+    writeLocalValue(`uninote_media_receipts_${uid}`, '{}');
+    setCloudWarning('A newer cloud version or deletion was kept. Download the conflict backup to recover your attempted edit.', 'conflict');
+
+    await sync.retryAccountSync(uid);
+
+    const records = JSON.parse(readLocalValue(`uninote_conflicts_${uid}`) || '[]');
+    expect(records).toHaveLength(1);
+    expect(records[0].resolvedAt).toBeUndefined();
+    expect(records[0].cloud).toEqual(cloud);
+    expect(getCloudWarning()).toBe('A newer cloud version or deletion was kept. Download the conflict backup to recover your attempted edit.');
+  });
+
   it('preserves a real cloud conflict through retry and backup acknowledgement', async () => {
     writeLocalValue(`uninote_conflicts_${uid}`, '[]');
     writeLocalValue(`uninote_outbox_${uid}`, '[]');
