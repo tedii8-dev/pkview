@@ -12,6 +12,7 @@ export const FOLDER_VAULT_DIRECTORY = 'pk-note-vault';
 export const FOLDER_VAULT_MANIFEST = 'manifest.json';
 
 export type FolderDirectory = any;
+export type FolderRootGuard = () => void;
 export interface FolderVaultSelection {
   parent: FolderDirectory;
   root: FolderDirectory;
@@ -90,6 +91,15 @@ function disconnectedError(): Error {
 
 function assertRootOperation(root: FolderDirectory, generation: number): void {
   if (retiredRoots.has(root) || rootGeneration(root) !== generation) throw disconnectedError();
+}
+
+/** Capture one active root for a multi-await synchronization operation. */
+export function createFolderRootGuard(root: FolderDirectory): FolderRootGuard {
+  const generation = rootGeneration(root);
+  return () => {
+    if (getActiveFolderRoot() !== root) throw disconnectedError();
+    assertRootOperation(root, generation);
+  };
 }
 
 function rememberDisconnected(vaultId: string): void {
@@ -179,15 +189,26 @@ async function getSavedHandle(): Promise<FolderDirectory | null> {
   } catch { return null; }
 }
 
-function enqueueFolderOperation<T>(operation: () => Promise<T>, root?: FolderDirectory): Promise<T> {
+function enqueueFolderOperation<T>(
+  operation: () => Promise<T>,
+  root?: FolderDirectory,
+  guard?: FolderRootGuard,
+): Promise<T> {
   const generation = root ? rootGeneration(root) : null;
+  const assert = guard || (root && generation !== null
+    ? () => assertRootOperation(root, generation)
+    : undefined);
   // Once disconnect starts, no new operation may be added to the old root's
   // drain barrier. Already queued operations are invalidated by the generation
   // check when they reach the front of the queue.
   if (root && retiredRoots.has(root)) return Promise.reject(disconnectedError());
-  const run = () => {
-    if (root && generation !== null) assertRootOperation(root, generation);
-    return operation();
+  const run = async () => {
+    assert?.();
+    const value = await operation();
+    // A disconnect may have won while the filesystem operation was awaiting.
+    // Do not report the old destination as successfully updated afterwards.
+    assert?.();
+    return value;
   };
   const result = operationQueue.then(run, run);
   operationQueue = result.then(() => undefined, () => undefined);
@@ -212,45 +233,78 @@ function assertSafePath(path: string): string[] {
   return parts;
 }
 
-async function getDirectory(root: FolderDirectory, parts: string[], create: boolean): Promise<FolderDirectory> {
+async function getDirectory(
+  root: FolderDirectory,
+  parts: string[],
+  create: boolean,
+  guard?: FolderRootGuard,
+): Promise<FolderDirectory> {
   let directory = root;
-  for (const part of parts) directory = await directory.getDirectoryHandle(part, { create });
+  for (const part of parts) {
+    guard?.();
+    directory = await directory.getDirectoryHandle(part, { create });
+    guard?.();
+  }
   return directory;
 }
 
-async function writeFileUnqueued(root: FolderDirectory, path: string, value: string | Blob): Promise<void> {
+async function writeFileUnqueued(
+  root: FolderDirectory,
+  path: string,
+  value: string | Blob,
+  guard?: FolderRootGuard,
+): Promise<void> {
   const parts = assertSafePath(path);
   const name = parts.pop()!;
-  const directory = await getDirectory(root, parts, true);
+  const directory = await getDirectory(root, parts, true, guard);
+  guard?.();
   const file = await directory.getFileHandle(name, { create: true });
+  guard?.();
   const writable = await file.createWritable();
+  guard?.();
   try {
     await writable.write(value);
+    guard?.();
     await writable.close();
+    guard?.();
   } catch (error) {
     try { await writable.abort(); } catch { /* noop */ }
     throw error;
   }
 }
 
-async function removeFileUnqueued(root: FolderDirectory, path: string): Promise<void> {
+async function removeFileUnqueued(
+  root: FolderDirectory,
+  path: string,
+  guard?: FolderRootGuard,
+): Promise<void> {
   const parts = assertSafePath(path);
   const name = parts.pop()!;
   try {
-    const directory = await getDirectory(root, parts, false);
+    const directory = await getDirectory(root, parts, false, guard);
+    guard?.();
     await directory.removeEntry(name);
+    guard?.();
   } catch (error: any) {
     if (error?.name !== 'NotFoundError') throw error;
   }
 }
 
-async function readFileUnqueued(root: FolderDirectory, path: string): Promise<Blob | null> {
+async function readFileUnqueued(
+  root: FolderDirectory,
+  path: string,
+  guard?: FolderRootGuard,
+): Promise<Blob | null> {
   const parts = assertSafePath(path);
   const name = parts.pop()!;
   try {
-    const directory = await getDirectory(root, parts, false);
+    const directory = await getDirectory(root, parts, false, guard);
+    guard?.();
     const file = await directory.getFileHandle(name, { create: false });
-    return await file.getFile();
+    guard?.();
+    const blob = await file.getFile();
+    guard?.();
+    return blob;
   } catch (error: any) {
     if (error?.name === 'NotFoundError' || error?.name === 'NotAllowedError') return null;
     throw error;
@@ -269,15 +323,28 @@ export function folderMetadataPath(kind: 'media' | 'visuals', id: string): strin
   return `${kind}-meta/${encodeFolderFilePart(id)}.json`;
 }
 
-export async function writeFolderJson(root: FolderDirectory, path: string, value: unknown): Promise<void> {
-  return enqueueFolderOperation(() => writeFileUnqueued(root, path, JSON.stringify(value)), root);
+export async function writeFolderJson(
+  root: FolderDirectory,
+  path: string,
+  value: unknown,
+  guard?: FolderRootGuard,
+): Promise<void> {
+  return enqueueFolderOperation(() => writeFileUnqueued(root, path, JSON.stringify(value), guard), root, guard);
 }
 
-export async function readFolderJson<T>(root: FolderDirectory, path: string): Promise<T | null> {
+export async function readFolderJson<T>(
+  root: FolderDirectory,
+  path: string,
+  guard?: FolderRootGuard,
+): Promise<T | null> {
   await operationQueue;
-  const blob = await readFileUnqueued(root, path);
+  guard?.();
+  const blob = await readFileUnqueued(root, path, guard);
+  guard?.();
   if (!blob) return null;
-  return JSON.parse(await blob.text()) as T;
+  const text = await blob.text();
+  guard?.();
+  return JSON.parse(text) as T;
 }
 
 /** Serialize read-modify-write index updates so concurrent writes cannot lose entries. */
@@ -285,55 +352,94 @@ export async function updateFolderJson<T>(
   root: FolderDirectory,
   path: string,
   updater: (current: T | null) => T,
+  guard?: FolderRootGuard,
 ): Promise<T> {
   return enqueueFolderOperation(async () => {
-    const blob = await readFileUnqueued(root, path);
+    const blob = await readFileUnqueued(root, path, guard);
+    guard?.();
     const current = blob ? JSON.parse(await blob.text()) as T : null;
+    guard?.();
     const next = updater(current);
-    await writeFileUnqueued(root, path, JSON.stringify(next));
+    await writeFileUnqueued(root, path, JSON.stringify(next), guard);
     return next;
-  }, root);
+  }, root, guard);
 }
 
-export async function writeFolderText(root: FolderDirectory, path: string, value: string): Promise<void> {
-  return enqueueFolderOperation(() => writeFileUnqueued(root, path, value), root);
+export async function writeFolderText(
+  root: FolderDirectory,
+  path: string,
+  value: string,
+  guard?: FolderRootGuard,
+): Promise<void> {
+  return enqueueFolderOperation(() => writeFileUnqueued(root, path, value, guard), root, guard);
 }
 
-export async function writeFolderBlob(root: FolderDirectory, path: string, blob: Blob): Promise<void> {
-  return enqueueFolderOperation(() => writeFileUnqueued(root, path, blob), root);
+export async function writeFolderBlob(
+  root: FolderDirectory,
+  path: string,
+  blob: Blob,
+  guard?: FolderRootGuard,
+): Promise<void> {
+  return enqueueFolderOperation(() => writeFileUnqueued(root, path, blob, guard), root, guard);
 }
 
-export async function removeFolderFile(root: FolderDirectory, path: string): Promise<void> {
-  return enqueueFolderOperation(() => removeFileUnqueued(root, path), root);
+export async function removeFolderFile(
+  root: FolderDirectory,
+  path: string,
+  guard?: FolderRootGuard,
+): Promise<void> {
+  return enqueueFolderOperation(() => removeFileUnqueued(root, path, guard), root, guard);
 }
 
-export async function readFolderBlob(root: FolderDirectory, path: string, mime?: string): Promise<Blob | null> {
+export async function readFolderBlob(
+  root: FolderDirectory,
+  path: string,
+  mime?: string,
+  guard?: FolderRootGuard,
+): Promise<Blob | null> {
   await operationQueue;
-  const blob = await readFileUnqueued(root, path);
+  guard?.();
+  const blob = await readFileUnqueued(root, path, guard);
+  guard?.();
   if (!blob) return null;
   return mime && blob.type !== mime ? blob.slice(0, blob.size, mime) : blob;
 }
 
-export async function readFolderText(root: FolderDirectory, path: string): Promise<string | null> {
-  const blob = await readFolderBlob(root, path, 'text/plain');
-  return blob ? blob.text() : null;
+export async function readFolderText(
+  root: FolderDirectory,
+  path: string,
+  guard?: FolderRootGuard,
+): Promise<string | null> {
+  const blob = await readFolderBlob(root, path, 'text/plain', guard);
+  const text = blob ? await blob.text() : null;
+  guard?.();
+  return text;
 }
 
 /** List only files below a vault-owned directory; unrelated parent files are never touched. */
-export async function listFolderFiles(root: FolderDirectory, directory = '', depth = 0): Promise<string[]> {
+export async function listFolderFiles(
+  root: FolderDirectory,
+  directory = '',
+  depth = 0,
+  guard?: FolderRootGuard,
+): Promise<string[]> {
   if (depth > MAX_LISTED_DEPTH) throw new Error('Folder vault directory is nested too deeply');
+  guard?.();
   const parts = directory ? assertSafePath(directory) : [];
-  const target = await getDirectory(root, parts, false);
+  const target = await getDirectory(root, parts, false, guard);
+  guard?.();
   const files: string[] = [];
   const entries = target.entries?.();
   if (!entries || typeof entries[Symbol.asyncIterator] !== 'function') {
     throw new Error('This browser cannot enumerate folder vault files');
   }
   for await (const [name, handle] of entries as AsyncIterable<[string, FolderDirectory]>) {
+    guard?.();
     if (files.length >= MAX_LISTED_FILES) throw new Error('Folder vault contains too many files to restore safely');
     const path = directory ? `${directory}/${name}` : name;
     if (handle.kind === 'file') files.push(path);
-    else if (handle.kind === 'directory') files.push(...await listFolderFiles(root, path, depth + 1));
+    else if (handle.kind === 'directory') files.push(...await listFolderFiles(root, path, depth + 1, guard));
+    guard?.();
   }
   return files;
 }

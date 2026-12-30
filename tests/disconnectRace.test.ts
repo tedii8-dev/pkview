@@ -1,24 +1,36 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   activateFolderVault,
   clearFolderVault,
   encodeFolderFilePart,
+  folderBlobPath,
+  folderMetadataPath,
   getActiveFolderRoot,
+  readFolderBlob,
   readFolderText,
   restoreFolderVault,
+  writeFolderText,
 } from '../src/uninote/lib/folderVault';
 import {
   flush,
   hasPendingLocalWrites,
   readLocalValue,
+  removeLocalValue,
   writeLocalValue,
 } from '../src/uninote/lib/localPersistence';
-import { mirrorCurrentVaultToFolder } from '../src/uninote/lib/folderVaultSync';
+import { mirrorCurrentVaultToFolder, restoreFolderVaultData } from '../src/uninote/lib/folderVaultSync';
+import * as mediaStore from '../src/uninote/utils/mediaStore';
 
 class MockFileHandle {
   kind = 'file' as const;
+  readGate: Promise<void> | null = null;
+  readStarted: (() => void) | null = null;
   constructor(public name: string, private directory: MockDirectory, private content: string | Blob | null = null) {}
   async getFile(): Promise<File> {
+    if (this.readGate) {
+      this.readStarted?.();
+      await this.readGate;
+    }
     if (this.content === null) throw new DOMException('Missing', 'NotFoundError');
     const blob = this.content instanceof Blob ? this.content : new Blob([this.content], { type: 'text/plain' });
     return new File([blob], this.name, { type: blob.type });
@@ -77,6 +89,7 @@ async function makeFolder(): Promise<MockDirectory> {
 
 afterEach(async () => {
   await clearFolderVault();
+  vi.restoreAllMocks();
   try { localStorage.clear(); } catch { /* noop */ }
 });
 
@@ -118,6 +131,97 @@ describe('folder disconnect races', () => {
     await mirrorCurrentVaultToFolder();
     expect(await readFolderText(root, `kv/${encodeFolderFilePart(key)}`)).toBe('offline browser value');
     expect(readLocalValue(key)).toBe('offline browser value');
+  });
+
+  it('does not hydrate a stale read after disconnect and reconnect', async () => {
+    const parent = await makeFolder();
+    const selection = await activateFolderVault(parent as any);
+    const root = selection.root as MockDirectory;
+    const kv = await root.getDirectoryHandle('kv', { create: true });
+    const key = `uninote_stale_read_${Date.now()}`;
+    const path = `kv/${encodeFolderFilePart(key)}`;
+    await writeFolderText(root, path, 'stale folder value');
+    const file = await kv.getFileHandle(encodeFolderFilePart(key), { create: false });
+    let release!: () => void;
+    let markStarted!: () => void;
+    file.readGate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    file.readStarted = () => markStarted();
+
+    const restoring = restoreFolderVaultData();
+    await started;
+    await clearFolderVault();
+    await activateFolderVault(parent as any);
+    release();
+    await restoring;
+
+    expect(getActiveFolderRoot()).toBe(root);
+    expect(readLocalValue(key)).toBeNull();
+    expect(hasPendingLocalWrites()).toBe(false);
+  });
+
+  it('does not restore a blob after switching folders during a read', async () => {
+    const parent = await makeFolder();
+    const selection = await activateFolderVault(parent as any);
+    const root = selection.root as MockDirectory;
+    const mediaId = `media_stale_restore_${Date.now()}.png`;
+    await writeFolderText(root, folderBlobPath('media', mediaId), 'stale image');
+    await writeFolderText(root, folderMetadataPath('media', mediaId), JSON.stringify({ filename: 'stale.png' }));
+    const media = await root.getDirectoryHandle('media', { create: false });
+    const file = await media.getFileHandle(encodeFolderFilePart(mediaId), { create: false });
+    let release!: () => void;
+    let markStarted!: () => void;
+    file.readGate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    file.readStarted = () => markStarted();
+
+    const restoring = restoreFolderVaultData();
+    await started;
+    await clearFolderVault();
+    const otherParent = await makeFolder();
+    await activateFolderVault(otherParent as any);
+    release();
+    await restoring;
+
+    expect(getActiveFolderRoot()).not.toBe(root);
+    expect(await mediaStore.getLocalMediaBlob(mediaId)).toBeNull();
+  });
+
+  it('cancels a mirror snapshot when the same folder reconnects', async () => {
+    const parent = await makeFolder();
+    const selection = await activateFolderVault(parent as any);
+    const root = selection.root as MockDirectory;
+    const key = `uninote_mirror_snapshot_${Date.now()}`;
+    writeLocalValue(key, 'snapshot value');
+    await flush();
+
+    const mediaId = 'media_reconnect_snapshot.png';
+    let releaseMedia!: () => void;
+    let markMediaStarted!: () => void;
+    const mediaGate = new Promise<void>(resolve => { releaseMedia = resolve; });
+    const mediaStarted = new Promise<void>(resolve => { markMediaStarted = resolve; });
+    vi.spyOn(mediaStore, 'getAllLocalMediaBlobs').mockImplementation(() => {
+      markMediaStarted();
+      return mediaGate.then(() => [{
+        id: mediaId,
+        blob: new Blob(['stale snapshot'], { type: 'image/png' }),
+        filename: 'stale.png',
+      }]);
+    });
+
+    const mirroring = mirrorCurrentVaultToFolder();
+    const outcome = mirroring.catch(error => error);
+    await mediaStarted;
+    await clearFolderVault();
+    await activateFolderVault(parent as any);
+    releaseMedia();
+    const error = await outcome;
+
+    expect(await readFolderBlob(root, folderBlobPath('media', mediaId))).toBeNull();
+    expect(error).toMatchObject({ name: 'FolderVaultDisconnectedError' });
+
+    removeLocalValue(key);
+    await flush();
   });
 
   it('does not let an older activation undo a newer disconnect', async () => {

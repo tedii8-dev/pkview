@@ -32,9 +32,11 @@ folder files, vault name, and vault ID. A persistent disconnected marker
 prevents accidental automatic restoration if handle deletion fails. Folder
 operations now have generations: new writes stop immediately, queued work is
 drained or invalidated, and unsent values/deletes move into the durable
-IndexedDB lane. Activation and disconnect are lifecycle-guarded so an older
-picker/manifest operation cannot undo a newer state. Reconnecting the same
-folder explicitly mirrors the current browser state.
+IndexedDB lane. Operation-scoped root guards also cancel stale reads and
+mirrors after disconnect, reconnect, or a folder switch. Activation and
+disconnect are lifecycle-guarded so an older picker/manifest operation cannot
+undo a newer state. Reconnecting the same folder explicitly mirrors the current
+browser state.
 
 Regression coverage is in `tests/folderVault.test.ts`,
 `tests/localPersistence.test.ts`, and `tests/disconnectRace.test.ts`.
@@ -102,7 +104,7 @@ file upload and drag-and-drop, including folder/ZIP bundling, remain available.
 |---|---|
 | `npm run typecheck` | Pass |
 | `npm run lint` | Pass |
-| `npm test -- --reporter=dot` | **31 files; 315 passed, 3 skipped (318 total)** |
+| `npm test -- --reporter=dot --maxWorkers=1` | **31 files; 318 passed, 3 skipped (321 total)** |
 | `npm run build` | Pass; Next.js production build completed |
 | `npm audit --json` | **0 vulnerabilities** |
 | `git diff --check` | Pass |

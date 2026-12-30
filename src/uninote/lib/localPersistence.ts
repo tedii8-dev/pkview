@@ -15,6 +15,8 @@ import {
   removeFolderFile,
   writeFolderText,
   subscribeFolderVaultDisconnect,
+  createFolderRootGuard,
+  type FolderRootGuard,
 } from './folderVault';
 
 const DB_NAME = 'uninote_kv_db';
@@ -86,13 +88,22 @@ function lsSet(key: string, value: string) {
   } catch { /* localStorage is only a best-effort mirror now */ }
 }
 
-async function restoreFolderValues(): Promise<void> {
+function isFolderDisconnect(error: unknown): boolean {
+  return (error as { name?: string } | null)?.name === 'FolderVaultDisconnectedError';
+}
+
+async function restoreFolderValues(guard?: FolderRootGuard): Promise<void> {
   const root = getActiveFolderRoot();
   if (!root) return;
+  const assert = guard || createFolderRootGuard(root);
   let files: string[];
-  try { files = await listFolderFiles(root, 'kv'); }
-  catch { return; }
+  try { files = await listFolderFiles(root, 'kv', 0, assert); }
+  catch (error) {
+    if (isFolderDisconnect(error)) throw error;
+    return;
+  }
   for (const path of files) {
+    assert();
     if (!path.startsWith('kv/') || path.slice(3).includes('/')) continue;
     const encoded = path.slice(3);
     let key: string;
@@ -105,26 +116,40 @@ async function restoreFolderValues(): Promise<void> {
     // only the IndexedDB lane; do not overwrite the conflicting folder file.
     const browserValue = lsGet(key);
     if (browserValue !== null) {
+      assert();
       mem.set(key, browserValue);
       dirty.set(key, browserValue);
       continue;
     }
     try {
-      const value = await readFolderText(root, `kv/${encoded}`);
+      const value = await readFolderText(root, `kv/${encoded}`, assert);
+      assert();
       if (value !== null) {
         // Migrate a folder-only value into IndexedDB as well. The folder remains
         // the write-through copy; no existing browser value is overwritten here.
         mem.set(key, value);
         dirty.set(key, value);
       }
-    } catch { /* Keep the rest of the vault readable. */ }
+    } catch (error) {
+      if (isFolderDisconnect(error)) throw error;
+      // Keep the rest of the vault readable after a damaged entry.
+    }
   }
 }
 
 /** Import folder-only values after a folder is explicitly activated. */
-export async function hydrateFolderVaultValues(): Promise<void> {
-  await restoreFolderValues();
-  if (dirty.size || folderDirty.size) await flush();
+export async function hydrateFolderVaultValues(guard?: FolderRootGuard): Promise<void> {
+  const root = getActiveFolderRoot();
+  const assert = guard || (root ? createFolderRootGuard(root) : undefined);
+  try {
+    await restoreFolderValues(assert);
+    assert?.();
+    if (dirty.size || folderDirty.size) await flush();
+    assert?.();
+  } catch (error) {
+    // A folder switch is a normal cancellation, not a device-storage failure.
+    if (!isFolderDisconnect(error)) throw error;
+  }
 }
 
 /** Load the whole durable store into memory. Must complete before the app renders. */
@@ -184,13 +209,17 @@ async function writeIndexedDbBatch(batch: Map<string, string | null>): Promise<v
   for (const key of batch.keys()) failed.delete(key);
 }
 
-async function writeFolderBatch(batch: Map<string, string | null>, root: any): Promise<void> {
+async function writeFolderBatch(
+  batch: Map<string, string | null>,
+  root: any,
+  guard: FolderRootGuard,
+): Promise<void> {
   // File System Access writes are deliberately sequential. This avoids a large
   // burst of writable streams and preserves the order of note edits.
   for (const [key, value] of batch) {
     const path = `kv/${encodeFolderFilePart(key)}`;
-    if (value === null) await removeFolderFile(root, path);
-    else await writeFolderText(root, path, value);
+    if (value === null) await removeFolderFile(root, path, guard);
+    else await writeFolderText(root, path, value, guard);
   }
   for (const key of batch.keys()) folderFailed.delete(key);
 }
@@ -234,6 +263,7 @@ export function flush(): Promise<void> {
   const generation = folderVaultGeneration;
   const idbBatch = new Map(dirty);
   const folderBatch = root ? new Map(folderDirty) : new Map<string, string | null>();
+  const folderGuard = root ? createFolderRootGuard(root) : undefined;
   dirty.clear();
   folderDirty.clear();
   const current = (async () => {
@@ -252,7 +282,7 @@ export function flush(): Promise<void> {
         moveFolderWritesToBrowser(folderBatch);
       } else {
         try {
-          await writeFolderBatch(folderBatch, root);
+          await writeFolderBatch(folderBatch, root, folderGuard!);
         } catch (error: any) {
           if (destinationChanged() || error?.name === 'FolderVaultDisconnectedError') {
             // Intentional disconnect/cancellation is not a folder failure. Keep
