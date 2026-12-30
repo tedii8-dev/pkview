@@ -6,6 +6,30 @@ import { getVisualReferences, isVisualId } from './visualMarker';
 export interface VaultVisual { mime: string; kind: string; title: string; dataUrl: string; sourceKind?: string; filename?: string; sourceText?: string }
 export interface VaultBackup { format: 'uninote-vault'; version: 2 | 3; exportedAt: number; notes: Note[]; folders: Folder[]; media: Record<string, string>; visuals?: Record<string, VaultVisual> }
 export interface ImportPlan { notes: Note[]; folders: Folder[]; media: Record<string, string>; visuals: Record<string, VaultVisual> }
+
+const ARCHIVED_BLOB_LIMIT = 25 * 1024 * 1024;
+
+/** Avoid allocating a second, decoded copy of an obviously oversized base64
+ * entry. The exact Blob size is still checked after decoding below. */
+function rejectOversizedBase64(dataUrl: string, label: string): void {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0 || !/;base64,/i.test(dataUrl.slice(0, comma))) return;
+  let payloadLength = 0;
+  // Scan in place instead of creating a whitespace-stripped copy of a potentially
+  // hundreds-of-megabytes string. Malformed input is left to the decoder below.
+  for (let i = comma + 1; i < dataUrl.length; i++) {
+    const code = dataUrl.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13)) continue;
+    const valid = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+      || (code >= 48 && code <= 57) || code === 43 || code === 47 || code === 61;
+    if (!valid) return;
+    payloadLength++;
+  }
+  if (payloadLength && Math.floor(payloadLength * 3 / 4) > ARCHIVED_BLOB_LIMIT + 3) {
+    throw new Error(`${label} exceeds 25 MB`);
+  }
+}
+
 const object = (value: any) => value && typeof value === 'object' && !Array.isArray(value);
 const string = (value: any, fallback: string) => typeof value === 'string' ? value : fallback;
 const timestamp = (value: any, fallback: number) => {
@@ -43,8 +67,9 @@ export function planVaultImport(input: unknown, destination: string, makeId: () 
       if (!object(data.media)) throw new Error('Invalid media archive');
       for (const [id, value] of Object.entries(data.media)) {
         if (!/^media_[a-zA-Z0-9._-]+$/.test(id) || typeof value !== 'string') throw new Error('Invalid media archive entry');
+        rejectOversizedBase64(value, 'Archived image');
         const blob = dataUrlToBlob(value);
-        if (blob.size > 25 * 1024 * 1024) throw new Error('Archived image exceeds 25 MB');
+        if (blob.size > ARCHIVED_BLOB_LIMIT) throw new Error('Archived image exceeds 25 MB');
         media[id] = value;
       }
     }
@@ -56,8 +81,9 @@ export function planVaultImport(input: unknown, destination: string, makeId: () 
         const mime = typeof value.mime === 'string' ? value.mime.toLowerCase() : '';
         const kind = typeof value.kind === 'string' ? value.kind : 'diagram';
         if (!allowedMimes.has(mime) || !['simulation', 'diagram', 'graph'].includes(kind)) throw new Error('Invalid visuals archive entry');
+        rejectOversizedBase64(value.dataUrl, 'Archived visual');
         const { blob } = dataUrlToBlobGeneral(value.dataUrl);
-        if (blob.size > 25 * 1024 * 1024) throw new Error('Archived visual exceeds 25 MB');
+        if (blob.size > ARCHIVED_BLOB_LIMIT) throw new Error('Archived visual exceeds 25 MB');
         const allowedSources = new Set(['html', 'svg', 'js', 'css', 'json', 'image', 'code']);
         const sourceKind = typeof value.sourceKind === 'string' && allowedSources.has(value.sourceKind) ? value.sourceKind : undefined;
         visuals[id.toLowerCase()] = {

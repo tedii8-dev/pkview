@@ -148,17 +148,11 @@ function cacheResolved(id: string, meta: VisualMeta, blob?: Blob) {
   resolved.set(id, meta);
   if (blob) blobCache.set(id, { blob, meta });
   while (resolved.size > MAX_RESOLVED_URLS) {
-    const oldest = resolved.keys().next().value as string;
-    if (oldest === id || isReferencedInDom(oldest)) {
-      // Never revoke a URL that an open note currently renders. Skipping the
-      // oldest entry and continuing protects active visuals without leaking
-      // unbounded URLs (active DOM count bounds the temporary excess).
-      const entries = [...resolved.entries()].filter(([key]) => key === id || (!isReferencedInDom(key) && key !== oldest));
-      if (!entries.length) break;
-      resolved.clear();
-      entries.forEach(([key, value]) => resolved.set(key, value));
-      continue;
-    }
+    // Never revoke a URL that an open note currently renders. Evict one older
+    // unreferenced entry at a time instead of clearing live entries wholesale;
+    // the active DOM bounds how far the soft cap can be exceeded.
+    const oldest = [...resolved.keys()].find(key => key !== id && !isReferencedInDom(key));
+    if (!oldest) break;
     const stale = resolved.get(oldest);
     resolved.delete(oldest);
     blobCache.delete(oldest);

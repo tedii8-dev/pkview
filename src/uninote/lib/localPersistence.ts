@@ -60,6 +60,14 @@ export function reportStorageFailure(message = 'Device storage is unavailable or
   emit();
 }
 
+/** Dismiss only the visible warning. Durable retry queues and pending-write
+ * guards remain intact, so closing a notice never acknowledges data loss. */
+export function clearStorageWarning(): void {
+  if (warning === null) return;
+  warning = null;
+  emit();
+}
+
 function openDb(): Promise<IDBDatabase> {
   if (!dbPromise) {
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {

@@ -147,18 +147,40 @@ function rememberIdentity(name: string, vaultId: string) {
   } catch { /* IndexedDB still retains the handle for this browser profile. */ }
 }
 
+function openHandleDbOnce(version?: number): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is unavailable'));
+    const request = version === undefined ? indexedDB.open(HANDLE_DB) : indexedDB.open(HANDLE_DB, version);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(HANDLE_STORE)) request.result.createObjectStore(HANDLE_STORE);
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => { db.close(); handleDatabase = null; };
+      resolve(db);
+    };
+    request.onerror = () => reject(request.error || new Error('Could not open folder vault settings'));
+    request.onblocked = () => reject(new Error('Folder vault settings are blocked by another tab'));
+  });
+}
+
 function openHandleDb(): Promise<IDBDatabase> {
   if (!handleDatabase) {
-    handleDatabase = new Promise<IDBDatabase>((resolve, reject) => {
-      if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB is unavailable'));
-      const request = indexedDB.open(HANDLE_DB, 1);
-      request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains(HANDLE_STORE)) request.result.createObjectStore(HANDLE_STORE);
-      };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error || new Error('Could not open folder vault settings'));
-      request.onblocked = () => reject(new Error('Folder vault settings are blocked by another tab'));
-    }).catch(error => { handleDatabase = null; throw error; });
+    handleDatabase = (async () => {
+      // Older builds could create this database before the handles store was
+      // introduced. A plain open then succeeds but every transaction fails;
+      // close and reopen at the next version so the upgrade creates it.
+      let db = await openHandleDbOnce(1).catch(error =>
+        (error as { name?: string } | null)?.name === 'VersionError'
+          ? openHandleDbOnce()
+          : Promise.reject(error));
+      if (!db.objectStoreNames.contains(HANDLE_STORE)) {
+        const nextVersion = db.version + 1;
+        db.close();
+        db = await openHandleDbOnce(nextVersion);
+      }
+      return db;
+    })().catch(error => { handleDatabase = null; throw error; });
   }
   return handleDatabase;
 }

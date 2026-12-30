@@ -281,14 +281,11 @@ function cacheResolved(id: string, url: string, blob?: Blob) {
   // Bound Blob-URL memory, but NEVER revoke a URL referenced by an open note:
   // an evicted URL could otherwise resolve to '' and show broken images.
   while (resolved.size > MAX_RESOLVED_URLS) {
-    const oldest = resolved.keys().next().value as string;
-    if (oldest === id || isReferencedInDom(oldest)) {
-      const entries = [...resolved.entries()].filter(([key]) => key === id || (!isReferencedInDom(key) && key !== oldest));
-      if (!entries.length) break;
-      resolved.clear();
-      entries.forEach(([key, value]) => resolved.set(key, value));
-      continue;
-    }
+    // Evict only an unreferenced, older entry. Clearing the whole map when the
+    // oldest entry is pinned both loses live URLs and can leave their object
+    // URLs untracked (and therefore impossible to revoke later).
+    const oldest = [...resolved.keys()].find(key => key !== id && !isReferencedInDom(key));
+    if (!oldest) break; // Active DOM references may temporarily exceed the soft cap.
     const stale = resolved.get(oldest);
     resolved.delete(oldest);
     blobCache.delete(oldest);
@@ -446,10 +443,15 @@ export async function localMediaStatus(content: string): Promise<{ ready: string
 
 /** Replace embedded base64 only after its Blob transaction has committed. */
 export async function sanitizeContentImages(content: string): Promise<string> {
-  let updated = content;
-  const dataUrls = [...new Set(content.match(/data:image\/[a-zA-Z0-9.+-]+;base64,[a-zA-Z0-9+/=]+/g) || [])];
-  for (const dataUrl of dataUrls) updated = updated.split(dataUrl).join(await registerLocalImage(dataUrl));
-  return updated;
+  const dataUrlPattern = /data:image\/[a-zA-Z0-9.+-]+;base64,[a-zA-Z0-9+/=]+/g;
+  const dataUrls = [...new Set(content.match(dataUrlPattern) || [])];
+  if (!dataUrls.length) return content;
+  // Register each unique image once, then replace all occurrences in one
+  // pass. The old split/join loop copied the complete note once per image,
+  // which became quadratic for large notes with several embedded photos.
+  const replacements = new Map<string, string>();
+  for (const dataUrl of dataUrls) replacements.set(dataUrl, await registerLocalImage(dataUrl));
+  return content.replace(dataUrlPattern, match => replacements.get(match) || match);
 }
 
 /** One-time, idempotent migration of the legacy localStorage image cache into the IndexedDB vault. */

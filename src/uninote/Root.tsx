@@ -23,13 +23,14 @@ class RootErrorBoundary extends React.Component<{ children: ReactNode }, { hasEr
     if (!this.state.hasError) return this.props.children;
     return (
       <div className="min-h-screen bg-[#131314] text-white flex flex-col items-center justify-center p-6 text-center font-sans">
-        <div className="max-w-md w-full bg-[#1c1d22] border border-white/10 rounded-3xl p-8 shadow-2xl space-y-5">
-          <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto text-2xl font-bold">!</div>
+        <div role="alert" className="relative max-w-md w-full bg-[#071a33] border border-[#1e4976] rounded-3xl p-8 shadow-2xl space-y-5">
+          <button type="button" onClick={this.handleReset} aria-label="Dismiss error and return to main vault" className="absolute top-4 right-4 p-1 rounded-lg text-blue-300 hover:text-blue-100 hover:bg-blue-400/10 cursor-pointer">×</button>
+          <div className="w-14 h-14 rounded-2xl bg-blue-500/10 border border-blue-500/20 text-blue-300 flex items-center justify-center mx-auto text-2xl font-bold">!</div>
           <div className="space-y-2">
             <h1 className="text-xl font-bold text-white tracking-tight">Something went wrong</h1>
             <p className="text-xs text-white/50 leading-relaxed">An unexpected interface issue occurred. Your notes are stored safely on this device; reloading will not delete them.</p>
           </div>
-          {this.state.error && <pre className="text-[11px] text-amber-300/80 bg-black/40 p-3 rounded-xl overflow-x-auto text-left font-mono max-h-32 no-scrollbar">{this.state.error.message || String(this.state.error)}</pre>}
+          {this.state.error && <pre className="text-[11px] text-blue-200/80 bg-black/40 p-3 rounded-xl overflow-x-auto text-left font-mono max-h-32 no-scrollbar">{this.state.error.message || String(this.state.error)}</pre>}
           <div className="flex flex-col gap-2 pt-2">
             <button type="button" onClick={this.handleReload} className="w-full py-3 px-4 rounded-xl bg-white text-black font-semibold text-xs transition-all hover:bg-white/90 active:scale-[0.98] cursor-pointer">Reload Application</button>
             <button type="button" onClick={this.handleReset} className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/70 hover:text-white text-xs font-medium transition-all cursor-pointer">Reset to Main Vault</button>

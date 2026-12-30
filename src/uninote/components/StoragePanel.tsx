@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { HardDrive, FolderSync, ShieldCheck } from 'lucide-react';
+import { HardDrive, ShieldCheck } from 'lucide-react';
+import { ErrorNotice } from './ErrorNotice';
 import { cn } from '../lib/utils';
 import { getStorageStatus, type StorageStatus } from '../lib/localPersistence';
 import { getActiveFolderVault, getSavedFolderVaultName, subscribeFolderVault, type FolderVaultSelection } from '../lib/folderVault';
@@ -46,6 +47,7 @@ function useStorageStatus() {
 export function StorageMeter({ noteBytes }: { noteBytes: number }) {
   const { status } = useStorageStatus();
   const [folder, setFolder] = useState<FolderVaultSelection | null>(() => getActiveFolderVault());
+  const [dismissedSavedVaultName, setDismissedSavedVaultName] = useState<string | null>(null);
   useEffect(() => {
     const syncFolder = () => setFolder(getActiveFolderVault());
     syncFolder();
@@ -74,11 +76,14 @@ export function StorageMeter({ noteBytes }: { noteBytes: number }) {
         {folder ? <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-400" /> : <HardDrive className="w-4 h-4 shrink-0" />}
         <span>{folder ? `Local folder vault: ${folder.name}. Notes, images and visuals are mirrored there.` : 'Browser storage is active. Open the user panel and choose Switch local Vault to select a device folder.'}</span>
       </div>
-      {!folder && savedVaultName && (
-        <div className="flex items-start gap-2 text-[11px] text-amber-400/90 leading-relaxed">
-          <FolderSync className="w-4 h-4 shrink-0" />
-          <span>Folder vault “{savedVaultName}” is disconnected. Your notes are safe in browser storage — open the user panel and choose Switch local Vault, then pick that same folder to reconnect mirroring. The folder&apos;s files were not deleted.</span>
-        </div>
+      {!folder && savedVaultName && dismissedSavedVaultName !== savedVaultName && (
+        <ErrorNotice
+          message={`Folder vault “${savedVaultName}” is remembered but not connected. Your notes are safe in browser storage. Reconnect the same folder when your browser asks for permission; its files were not deleted.`}
+          onDismiss={() => setDismissedSavedVaultName(savedVaultName)}
+          autoDismiss={false}
+          className="text-[11px]"
+          dismissLabel="Dismiss saved folder warning"
+        />
       )}
     </div>
   );

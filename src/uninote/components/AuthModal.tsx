@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { AlertCircle, Cloud, Loader2, Lock, Mail, X } from 'lucide-react';
+import { Cloud, Loader2, Lock, Mail, X } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { ErrorNotice } from './ErrorNotice';
 
 export interface AuthSubmitResult { ok: boolean; error?: string; needsConfirmation?: boolean }
 
@@ -123,10 +124,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSubmit 
               </label>
 
               {error && (
-                <div role="alert" className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{error}</span>
-                </div>
+                <ErrorNotice
+                  message={error}
+                  onDismiss={() => setError(null)}
+                  dismissLabel="Dismiss authentication error"
+                />
               )}
 
               <button

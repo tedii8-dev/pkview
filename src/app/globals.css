@@ -881,56 +881,40 @@ mark.search-match-active {
   .backdrop-blur-xl, .backdrop-blur-md { backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
 }
 
-/* Interactive simulation thumbnails: always show a framed, labelled live
-   preview with a bright white sliver accent, even on mobile browsers that
-   ignore aspect-ratio or start with a blank canvas. */
+/* Simulation holders are deliberately line-free. In particular, do not add
+   a white accent, outline, ring or drop shadow to the card, bar, stage or
+   iframe: those decorative strokes are visible at the holder corners on
+   mobile WebViews and were reported as two stray lines. The ordinary gear
+   remains the only control chrome. */
 .visual-simulation-wrapper { min-height: 220px; }
-.visual-simulation-card {
-  /* Line-free holder: no border, ring, or drop shadow can draw corner lines. */
-  box-shadow: none;
+.visual-simulation-card,
+.visual-simulation-bar,
+.visual-simulation-stage,
+.visual-simulation-stage iframe {
+  border: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
 }
-.visual-simulation-sliver {
-  display: inline-block;
-  width: 3px;
-  height: 14px;
-  border-radius: 999px;
-  background: #ffffff;
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.85);
-  flex-shrink: 0;
-}
+.visual-simulation-card { overflow: hidden; }
+.visual-simulation-bar { background: #000000; }
 .visual-simulation-stage { min-height: 220px; background: #0c0c0e; }
-.visual-simulation-stage iframe { border: 0; display: block; width: 100%; height: 100%; min-height: 220px; }
-/* The circular "sitting" dot on a simulation carries a white sliver so it is
-   instantly distinguishable from ordinary image / video media dots. */
+.visual-simulation-stage iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 220px;
+}
+/* Keep the simulation gear visually identical to other media controls. No
+   simulation-specific border, pseudo-element or white dot is generated. */
 .visual-simulation-wrapper > .media-adjust-trigger,
 .visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger {
-  background-color: #050507 !important;
-  border: 1.5px solid rgba(255, 255, 255, 0.9) !important;
+  background-color: rgba(0, 0, 0, 0.8) !important;
   color: #ffffff !important;
-  overflow: hidden;
 }
 .visual-simulation-wrapper > .media-adjust-trigger svg,
 .visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger svg {
   color: #ffffff !important;
   stroke: #ffffff !important;
-}
-.visual-simulation-wrapper > .media-adjust-trigger::after,
-.visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger::after {
-  content: '';
-  position: absolute;
-  top: 4px;
-  right: 3px;
-  width: 3px;
-  height: 11px;
-  border-radius: 999px;
-  background: #ffffff;
-  box-shadow: 0 0 7px rgba(255, 255, 255, 0.95);
-  pointer-events: none;
-}
-.visual-simulation-wrapper > .media-adjust-trigger:hover::after,
-.visual-embed-wrapper[data-visual-kind="simulation"] > .media-adjust-trigger:hover::after {
-  background: #000000;
-  box-shadow: none;
 }
 
 /* Inline diagram pinch/pan is a temporary view transform. It does not alter
@@ -952,25 +936,14 @@ mark.search-match-active {
   z-index: 25;
   padding: 8px 12px;
   border-radius: 10px;
-  background: rgba(69, 10, 10, 0.92);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fecaca;
+  background: rgba(7, 26, 51, 0.97);
+  border: 1px solid rgba(30, 73, 118, 0.9);
+  color: #dbeafe;
   font-size: 11px;
   line-height: 1.4;
-  pointer-events: none;
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 .media-embed-wrapper.visual-broken > img { display: none; }
-.media-embed-wrapper.visual-broken::before {
-  content: 'This image or visual could not be displayed — use the gear icon for options or re-insert it';
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  min-height: 160px;
-  padding: 1.5rem;
-  border-radius: 1rem;
-  background: rgba(0, 0, 0, 0.4);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  color: rgba(255, 255, 255, 0.65);
-  font-size: 0.85rem;
-}

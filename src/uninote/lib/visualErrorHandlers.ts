@@ -1,4 +1,34 @@
 import { repairVisualAsset } from './visualsStore';
+import { ERROR_NOTICE_TIMEOUT_MS } from './notifications';
+
+function clearVisualRuntimeHint(wrapper: Element): void {
+  wrapper.querySelectorAll('.visual-runtime-hint').forEach(note => note.remove());
+}
+
+function showVisualRuntimeHint(wrapper: HTMLElement, message: string): void {
+  clearVisualRuntimeHint(wrapper);
+  const note = document.createElement('div');
+  note.className = 'visual-runtime-hint';
+  note.setAttribute('role', 'alert');
+  const text = document.createElement('span');
+  text.style.flex = '1';
+  text.textContent = message;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.textContent = '×';
+  close.setAttribute('aria-label', 'Dismiss visual error');
+  close.style.cssText = 'background:none;border:0;color:#dbeafe;font-size:16px;cursor:pointer;line-height:1;padding:0 2px';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const dismiss = () => { if (timer) clearTimeout(timer); note.remove(); };
+  close.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    dismiss();
+  });
+  note.append(text, close);
+  wrapper.appendChild(note);
+  timer = setTimeout(dismiss, ERROR_NOTICE_TIMEOUT_MS);
+}
 
 /** Self-heal a preview whose blob Visual ID cannot be resolved (e.g. a visual
  *  still in the cloud outbox or a renamed ID). Looks up the blob by its exact
@@ -14,10 +44,7 @@ export function attachVisualLoadFallback(container: HTMLElement): () => void {
       // A relative external asset inside a visual failed to load; surface a
       // readable diagnostic instead of an unexplained blank simulation.
       if (el?.tagName === 'IMG' || el?.tagName === 'SCRIPT') {
-        const note = document.createElement('div');
-        note.className = 'visual-runtime-hint';
-        note.textContent = `External asset "${src}" could not be loaded inside the sandbox.`;
-        wrapper.appendChild(note);
+        showVisualRuntimeHint(wrapper as HTMLElement, `External asset "${src}" could not be loaded inside the sandbox.`);
       }
       return;
     }
@@ -68,9 +95,11 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
     const src = img.getAttribute('src') || '';
     if (!/^blob:/i.test(src)) {
       wrapper.classList.remove('visual-broken');
+      clearVisualRuntimeHint(wrapper);
       return;
     }
     wrapper.classList.add('visual-broken');
+    showVisualRuntimeHint(wrapper as HTMLElement, 'This image or visual could not be displayed — use the gear icon for options or re-insert it');
     // Ordinary image embeds (HEIC, corrupt bytes, unsupported codec) get an
     // honest notice instead of a blank frame; only VS visuals can self-heal.
     if (!wrapper.classList.contains('visual-embed-wrapper')) return;
@@ -98,6 +127,7 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
           node.setAttribute('data-visual-kind', 'simulation');
           node.classList.add('visual-simulation-wrapper');
           node.classList.remove('visual-broken');
+          clearVisualRuntimeHint(node);
         });
         return;
       }
@@ -109,7 +139,10 @@ export function attachVisualStatusHandlers(container: HTMLElement): () => void {
   const onMediaLoad = (e: Event) => {
     const img = e.target as HTMLImageElement | null;
     const wrapper = img?.closest?.('.visual-embed-wrapper, .image-embed-wrapper, .media-embed-wrapper');
-    if (wrapper) wrapper.classList.remove('visual-broken');
+    if (wrapper) {
+      wrapper.classList.remove('visual-broken');
+      clearVisualRuntimeHint(wrapper);
+    }
   };
   container.addEventListener('error', onMediaError, true);
   container.addEventListener('load', onMediaLoad, true);
@@ -125,6 +158,7 @@ export function clearRecoveredVisualErrors(container: HTMLElement): void {
     const img = wrapper.querySelector('img');
     if (img && /^blob:/i.test(img.getAttribute('src') || '') && img.complete && img.naturalWidth > 0) {
       wrapper.classList.remove('visual-broken');
+      clearVisualRuntimeHint(wrapper);
     }
   });
 }

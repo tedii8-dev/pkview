@@ -10,7 +10,7 @@ import { authTransitionGuard, hasConflictBackups } from './lib/cloudSync';
 import { getCloudWarning, getCloudWarningKind, subscribeCloudStatus, setCloudWarning, clearCloudWarning } from './lib/cloudStatus';
 import { readLocalValue } from './lib/localPersistence';
 import { useMediaRevision } from './hooks/useMediaRevision';
-import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPendingWrites, hasPendingLocalWrites, flush } from './lib/localPersistence';
+import { getStorageWarning, subscribeStorageWarnings, writeLocalValue, retryPendingWrites, hasPendingLocalWrites, flush, clearStorageWarning } from './lib/localPersistence';
 import { parseContentIntoSegments, isMediaLine, replaceSegmentText, deleteSegment, updateMediaMarker, insertAtSelection, stepMediaSize } from './lib/sectionContent';
 export { parseContentIntoSegments } from './lib/sectionContent';
 export type { ContentSegment } from './lib/sectionContent';
@@ -62,11 +62,13 @@ import JSZip from 'jszip';
 import TurndownService from 'turndown';
 import { getLocalMediaBlob, getAllLocalMediaBlobs, registerLocalImage, resolveLocalImage, sanitizeContentImages, getMediaCandidates, getPendingMediaWrites, subscribeMedia, compressImageFile, hydrateMedia } from './utils/mediaStore';
 import {
-  getActiveFolderVault, getActiveFolderRoot, pickFolderVault, requestFolderDirectoryPicker, clearFolderVault, subscribeFolderVault,
+  getActiveFolderVault, getActiveFolderRoot, getSavedFolderVaultName, pickFolderVault, requestFolderDirectoryPicker, clearFolderVault, subscribeFolderVault,
   type FolderVaultSelection,
 } from './lib/folderVault';
 import { mirrorCurrentVaultToFolder, restoreFolderVaultData } from './lib/folderVaultSync';
 import { emitOverlayOpen, OVERLAY_OPEN_EVENT } from './lib/overlayEvents';
+import { ErrorNotice } from './components/ErrorNotice';
+import { ERROR_NOTICE_CLASS_NAME, toastTimeoutForType } from './lib/notifications';
 
 // --- Custom UI Components ---
 
@@ -142,6 +144,8 @@ export default function App() {
   const [importWarning, setImportWarning] = useState<string | null>(null);
   const cloudWarning = React.useSyncExternalStore(subscribeCloudStatus, getCloudWarning, () => null);
   const cloudWarningKind = React.useSyncExternalStore(subscribeCloudStatus, getCloudWarningKind, () => null);
+  const [dismissedCloudWarning, setDismissedCloudWarning] = useState<string | null>(null);
+  useEffect(() => { setDismissedCloudWarning(null); }, [cloudWarning, cloudWarningKind]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -153,6 +157,10 @@ export default function App() {
     syncFolderVault();
     return subscribeFolderVault(syncFolderVault);
   }, []);
+  // The handle may need a fresh browser permission gesture after a reload.
+  // Keep its remembered identity visible instead of forgetting the choice and
+  // presenting an unrelated new-folder flow.
+  const savedFolderName = !folderVault ? getSavedFolderVaultName() : null;
   const [currentTheme, setCurrentTheme] = useState<ThemeId>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('aetheria_settings') || '{}');
@@ -643,7 +651,7 @@ export default function App() {
     setToasts(prev => [...prev.slice(-3), { id, message, type }]);
     setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
-    }, 4000);
+    }, toastTimeoutForType(type));
   }, []);
 
   const handleSwitchToLocal = () => {
@@ -1769,12 +1777,20 @@ export default function App() {
       const nextFolders = [...folders, ...plan.folders];
       const nextNotes = [...plan.notes, ...loadGuestNotes(uid)];
       const folderSaved = saveGuestFolders(nextFolders, uid); const notesSaved = saveGuestNotes(nextNotes, uid);
+      // saveGuest* only queues an IndexedDB write. Do not announce a completed
+      // import (or let the user reload immediately) before that write settles.
+      await flush();
+      if ((uid || null) !== accountUidRef.current) return;
+      const importDurable = folderSaved && notesSaved && !hasPendingLocalWrites();
       setAllFolders(nextFolders); setAllVaultNotes(nextNotes);
-      if (missingImages) setImportWarning(`${missingImages} image reference(s) have no local Blob or archived image. Note text is retained; restore those images before exporting a complete backup.`);
+      if (!importDurable) setImportWarning('The imported note could not be saved to device storage. Keep this tab open and retry saving before reloading.');
+      else if (missingImages) setImportWarning(`${missingImages} image reference(s) have no local Blob or archived image. Note text is retained; restore those images before exporting a complete backup.`);
       else setImportWarning(null);
       if (plan.notes[0]) { addToRecentNotes(plan.notes[0].id); handleSelectNote(plan.notes[0], 0, 0); }
-      setSyncStatus(folderSaved && notesSaved ? 'local' : 'error');
-      showToast(`Imported ${plan.notes.length} note(s) and ${plan.folders.length} folder(s). Imports remain local until explicitly kept.`, 'success');
+      setSyncStatus(importDurable ? 'local' : 'error');
+      showToast(importDurable
+        ? `Imported ${plan.notes.length} note(s) and ${plan.folders.length} folder(s). Imports remain local until explicitly kept.`
+        : 'The import is visible in this tab but could not be saved. Keep this tab open and retry saving.', importDurable ? 'success' : 'error');
     } catch (err: any) { if ((uid || null) === accountUidRef.current) showToast(`Failed to import file: ${err.message}`, 'error'); }
   };
 
@@ -1815,14 +1831,22 @@ export default function App() {
       const folderSaved = saveGuestFolders(nextFolders, uid);
       const notesSaved = saveGuestNotes(nextNotes, uid);
       if (!folderSaved || !notesSaved) throw new Error('Device storage could not commit the imported note. Your existing notes were not deleted; free space and retry.');
+      // As with vault JSON imports, wait for the actual IndexedDB transaction;
+      // the synchronous save functions only update the in-memory queue.
+      await flush();
+      if ((uid || null) !== accountUidRef.current) return false;
+      const importDurable = folderSaved && notesSaved && !hasPendingLocalWrites();
       setAllFolders(nextFolders); setAllVaultNotes(nextNotes);
-      if (plan.skipped.length && !opts?.silent) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
       const detail = plan.skipped.slice(0, 4).map(x => `${x.path.split('/').pop()} (${x.reason})`).join('; ');
-      if (!opts?.silent) showToast(`Study pack imported: ${plan.imported.length} file(s)${plan.imported.length ? ' — ' + plan.imported.slice(0, 3).join(', ') : ''}.${plan.skipped.length ? ` Skipped: ${detail}${plan.skipped.length > 4 ? ` +${plan.skipped.length - 4} more` : ''}` : ''}`, 'success');
+      if (!importDurable) setImportWarning('The imported note could not be saved to device storage. Keep this tab open and retry saving before reloading.');
+      else if (plan.skipped.length && !opts?.silent) setImportWarning(`Imported "${plan.note.title}" — ${plan.skipped.length} file(s) were skipped. Details in the toast.`);
+      if (!opts?.silent) showToast(importDurable
+        ? `Study pack imported: ${plan.imported.length} file(s)${plan.imported.length ? ' — ' + plan.imported.slice(0, 3).join(', ') : ''}.${plan.skipped.length ? ` Skipped: ${detail}${plan.skipped.length > 4 ? ` +${plan.skipped.length - 4} more` : ''}` : ''}`
+        : 'Study pack import needs attention: the note could not be saved. Keep this tab open and retry saving.', importDurable ? 'success' : 'error');
       addToRecentNotes(plan.note.id);
       handleSelectNote(plan.note, 0, 0);
-      setSyncStatus(folderSaved && notesSaved ? 'local' : 'error');
-      return true;
+      setSyncStatus(importDurable ? 'local' : 'error');
+      return importDurable;
     } catch (err: any) {
       if ((uid || null) === accountUidRef.current && !opts?.silent) showToast(`Study pack import failed: ${err.message}`, 'error');
       return false;
@@ -2029,39 +2053,56 @@ export default function App() {
               if (getPendingMediaWrites() || hasPendingLocalWrites()) { showToast('Finish image saves or export unsaved changes before updating.', 'error'); return; }
               try { await applyPwaUpdate(); } catch { showToast('Update could not be applied. Keep this tab open and retry when ready.', 'error'); }
             }}>Update and reload</button></div>}
-            {importWarning && <div role="alert" className="my-3 p-3 rounded-xl border border-amber-500 text-sm">{importWarning}<button className="ml-3 underline" onClick={() => setImportWarning(null)}>Dismiss</button></div>}
-            {cloudWarning && user && <div role="alert" className="my-3 p-4 rounded-xl bg-amber-500/15 border border-amber-500 text-text text-sm">
-              {cloudWarning} <button className="ml-3 underline" onClick={() => { void handleSyncLocalToCloud(); }}>Retry cloud sync</button>
-              {hasConflictBackups(readLocalValue(`uninote_conflicts_${user.uid}`)) && <button className="ml-3 underline" onClick={handleDownloadConflictBackup}>Download conflict backup</button>}
-            </div>}
+            {importWarning && (
+              <ErrorNotice
+                message={importWarning}
+                onDismiss={() => setImportWarning(null)}
+                className="my-3"
+                dismissLabel="Dismiss import warning"
+              />
+            )}
+            {cloudWarning && user && dismissedCloudWarning !== cloudWarning && (
+              <ErrorNotice
+                message={cloudWarning}
+                onDismiss={() => {
+                  if (cloudWarningKind === 'conflict') setDismissedCloudWarning(cloudWarning);
+                  else setCloudWarning(null);
+                }}
+                className="my-3"
+                autoDismiss={cloudWarningKind !== 'conflict'}
+                dismissLabel="Dismiss cloud warning"
+                actions={<>
+                  <button type="button" className="underline text-blue-200 hover:text-white" onClick={() => { void handleSyncLocalToCloud(); }}>Retry cloud sync</button>
+                  {hasConflictBackups(readLocalValue(`uninote_conflicts_${user.uid}`)) && <button type="button" className="underline text-blue-200 hover:text-white" onClick={handleDownloadConflictBackup}>Download conflict backup</button>}
+                </>}
+              />
+            )}
             {pendingMediaWrites > 0 && <div role="status" className="my-3 p-3 rounded-xl bg-accent/10 text-text text-sm">Saving image locally… Wait before closing this tab.</div>}
             {storageWarning && (
-              <div role="alert" className="my-3 p-4 rounded-xl bg-amber-500/15 border border-amber-500 text-text text-sm">
-                <strong>Storage warning:</strong> {storageWarning}
-                <button className="ml-3 underline" onClick={() => { if (retryPendingWrites()) setSyncStatus('local'); }}>Retry saving</button>
-              </div>
+              <ErrorNotice
+                message={`Storage warning: ${storageWarning}`}
+                onDismiss={() => clearStorageWarning()}
+                className="my-3"
+                dismissLabel="Dismiss storage warning"
+                actions={<button type="button" className="underline text-blue-200 hover:text-white" onClick={() => { if (retryPendingWrites()) setSyncStatus('local'); }}>Retry saving</button>}
+              />
             )}
             {/* Error / popup alert banner */}
             {error && (
-              <div className="mt-4 mb-2 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs flex items-center justify-between gap-3 shadow-md">
-                <div className="flex items-center gap-2 min-w-0">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
-                  <span>{error}</span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <a
-                    href={window.location.href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 text-amber-200 font-semibold underline text-xs transition-colors"
-                  >
-                    Open in new tab <ChevronRight className="w-3 h-3" />
-                  </a>
-                  <button onClick={() => setError(null)} className="p-1 text-amber-400/70 hover:text-text rounded transition-colors cursor-pointer">
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
+              <ErrorNotice
+                message={error}
+                onDismiss={() => setError(null)}
+                className="mt-4 mb-2 rounded-2xl"
+                dismissLabel="Dismiss error"
+                actions={<a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-400/15 hover:bg-blue-400/25 text-blue-100 font-semibold underline text-xs transition-colors"
+                >
+                  Open in new tab <ChevronRight className="w-3 h-3" />
+                </a>}
+              />
             )}
 
             {/* Collapsible Side Panel (Drawer sliding from right) */}
@@ -2142,10 +2183,14 @@ export default function App() {
                           className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-accent/15 border border-accent/30 text-accent font-semibold text-xs hover:bg-accent/25 transition-all cursor-pointer disabled:opacity-50"
                         >
                           <HardDrive className="w-4 h-4" />
-                          <span>{isSwitchingFolder ? 'Choose a folder…' : 'Switch local Vault'}</span>
+                          <span>{isSwitchingFolder ? 'Choose a folder…' : savedFolderName ? `Reconnect ${savedFolderName}` : 'Switch local Vault'}</span>
                         </button>
                         <p className="text-[11px] text-text/45 leading-relaxed">
-                          {folderVault ? `Notes, folders, images and visuals are mirrored to ${folderVault.name}.` : 'Choose a device folder to keep a durable local copy. Your existing browser vault is not deleted.'}
+                          {folderVault
+                            ? `Notes, folders, images and visuals are mirrored to ${folderVault.name}.`
+                            : savedFolderName
+                              ? `Folder “${savedFolderName}” is remembered. Browser storage remains active; reconnect it when your browser asks for folder permission.`
+                              : 'Choose a device folder to keep a durable local copy. Your existing browser vault is not deleted.'}
                         </p>
                         {folderVault && (
                           <button
@@ -2175,14 +2220,25 @@ export default function App() {
                           </button>
                         </div>
                       ) : (
-                        <button
-                          onClick={handleSyncLocalToCloud}
-                          disabled={isSyncing}
-                          className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-text border border-white/10 font-semibold text-xs transition-all cursor-pointer disabled:opacity-50"
-                        >
-                          {isSyncing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" /> : <CloudUpload className="w-3.5 h-3.5 text-accent" />}
-                          <span>{isSyncing ? "Syncing notes to Cloud..." : "Sync Local Notes to Cloud Account"}</span>
-                        </button>
+                        <>
+                          <button
+                            onClick={handleSyncLocalToCloud}
+                            disabled={isSyncing}
+                            className="w-full flex items-center justify-center gap-2.5 p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-text border border-white/10 font-semibold text-xs transition-all cursor-pointer disabled:opacity-50"
+                          >
+                            {isSyncing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" /> : <CloudUpload className="w-3.5 h-3.5 text-accent" />}
+                            <span>{isSyncing ? "Syncing notes to Cloud..." : "Sync Local Notes to Cloud Account"}</span>
+                          </button>
+                          {hasConflictBackups(readLocalValue(`uninote_conflicts_${user.uid}`)) && (
+                            <button
+                              type="button"
+                              onClick={handleDownloadConflictBackup}
+                              className="w-full rounded-xl border border-blue-500/30 bg-blue-950/40 px-3 py-2 text-xs font-semibold text-blue-200 hover:bg-blue-900/50 cursor-pointer"
+                            >
+                              Download conflict backup
+                            </button>
+                          )}
+                        </>
                       )}
 
                       {/* Quick Actions (Note, Folder, Import) */}
@@ -2269,7 +2325,7 @@ export default function App() {
                             {user && <button onClick={() => { void handleSyncLocalToCloud(); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Retry cloud sync</button>}
                             <button onClick={() => { emitOverlayOpen(); setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay')); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
                           </div>
-                          {mediaHealth?.missing ? <p className="text-xs text-amber-400">Some images exist nowhere (this browser or cloud). Notes and layouts are intact — re-insert those images to restore them.</p> : null}
+                          {mediaHealth?.missing ? <p className="text-xs text-blue-300">Some images exist nowhere (this browser or cloud). Notes and layouts are intact — re-insert those images to restore them.</p> : null}
                         </div>
                       </div>
 
@@ -3116,20 +3172,20 @@ export default function App() {
               exit={{ opacity: 0, y: 10, scale: 0.95 }}
               className={cn(
                 "pointer-events-auto flex items-center gap-3 p-3.5 rounded-2xl shadow-2xl border text-sm font-medium backdrop-blur-xl",
-                t.type === 'error' ? "bg-red-950/95 border-red-500/30 text-red-200" :
+                t.type === 'error' ? ERROR_NOTICE_CLASS_NAME :
                 t.type === 'success' ? "bg-emerald-950/95 border-emerald-500/30 text-emerald-200" :
                 "bg-surface/95 border-white/10 text-text"
               )}
             >
-              {t.type === 'error' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
+              {t.type === 'error' && <AlertCircle className="w-4 h-4 text-blue-300 shrink-0" />}
               {t.type === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
               {t.type === 'info' && <Sparkles className="w-4 h-4 text-accent shrink-0" />}
               <span className="flex-1 text-xs sm:text-sm leading-relaxed">{t.message}</span>
               <button
                 type="button"
                 onClick={() => setToasts(prev => prev.filter(item => item.id !== t.id))}
-                className="p-1 text-text/40 hover:text-text rounded-lg hover:bg-white/10 shrink-0 cursor-pointer"
-                aria-label="Dismiss notification"
+                className={cn('p-1 rounded-lg hover:bg-white/10 shrink-0 cursor-pointer', t.type === 'error' ? 'text-blue-300/80 hover:text-blue-100' : 'text-text/40 hover:text-text')}
+                aria-label={t.type === 'error' ? 'Dismiss error notification' : 'Dismiss notification'}
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -3294,6 +3350,32 @@ export const LatexBlockView: React.FC<{ formula: string; displayMode?: boolean }
 });
 LatexBlockView.displayName = 'LatexBlockView';
 
+/** Replace only placeholders that are waiting for IndexedDB/cloud hydration.
+ * A store revision must not rebuild the whole note: doing so reloads every
+ * running simulation and repeatedly decodes large images in otherwise valid
+ * embeds. Delegated preview event handlers keep working after these moves. */
+function replaceHydrationPlaceholders(container: HTMLElement, html: string): boolean {
+  if (!html) return false;
+  const next = document.createElement('div');
+  next.innerHTML = html;
+  const currentWrappers = Array.from(container.querySelectorAll('.media-embed-wrapper'));
+  const nextWrappers = Array.from(next.querySelectorAll('.media-embed-wrapper'));
+  const identity = (wrapper: Element) => wrapper.getAttribute('data-visual-id')
+    || wrapper.getAttribute('data-raw-url') || wrapper.getAttribute('data-video-id') || '';
+  let changed = false;
+  nextWrappers.forEach((nextWrapper, index) => {
+    const current = currentWrappers[index];
+    if (!current || identity(current) !== identity(nextWrapper)) return;
+    const image = current.querySelector('img');
+    const waitingForImage = Boolean(image && !(image.getAttribute('src') || '').trim());
+    const waitingForVisual = (current.textContent || '').includes('Loading visual');
+    if (!waitingForImage && !waitingForVisual) return;
+    current.replaceWith(nextWrapper);
+    changed = true;
+  });
+  return changed;
+}
+
 // Memoized High-Performance Markdown Preview Component
 export const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '', searchMatchIndex = 0, onSelectMedia, onOpenVisual }: MarkdownPreviewProps) => {
   const mediaRevision = useMediaRevision();
@@ -3337,7 +3419,7 @@ export const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '
 
     const handleMediaClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (!target) return;
+      if (!target || target.closest('.visual-runtime-hint')) return;
       if (inlineGesturesRef.current?.consumeClickSuppression(target)) {
         e.preventDefault();
         e.stopPropagation();
@@ -3449,11 +3531,18 @@ export const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '
     // High-Performance Fast-Path (0.1ms, 60fps): If only media layout markers changed, update layout in-place!
     // This avoids wiping the DOM, avoids reloading YouTube iframes, and avoids re-running KaTeX across the document.
     // Store notifications can change only the rendered HTML (for example, a
-    // visual resolving from IndexedDB), so never treat those as layout-only
-    // updates and leave a loading placeholder in the DOM.
+    // visual resolving from IndexedDB). Patch just unresolved placeholders
+    // before applying any layout-only update; never rebuild a running note.
     const storeRevisionChanged = previousMediaRevisionRef.current !== mediaRevision
       || previousVisualRevisionRef.current !== visualRevision;
-    if (!storeRevisionChanged && currentBase === prevBaseContentRef.current && container.children.length > 0) {
+    if (currentBase === prevBaseContentRef.current && container.children.length > 0) {
+      if (storeRevisionChanged) {
+        // Only unresolved placeholders need new markup. Keep every other DOM
+        // node (and every running iframe) intact while hydration completes.
+        replaceHydrationPlaceholders(container, htmlContent);
+        previousMediaRevisionRef.current = mediaRevision;
+        previousVisualRevisionRef.current = visualRevision;
+      }
       const lines = content.split('\n');
       const existingWrappers = Array.from(container.querySelectorAll('.media-embed-wrapper')) as HTMLElement[];
 

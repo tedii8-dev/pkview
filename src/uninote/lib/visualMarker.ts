@@ -322,9 +322,13 @@ export async function repairVisualBlob(
     // the chat-repair pass over them served no purpose and was the main cause
     // of multi-second reload freezes; the current-bridge marker proves they
     // were produced by this pipeline.
-    const withoutRejectedPatch = stripLegacyVisualRuntimePatch(source);
-    const hugeWithCurrentBridge = withoutRejectedPatch.length > 1_000_000
-      && withoutRejectedPatch.includes('__pkVisualBridgeMode:1');
+    // Check the cheap marker before scanning every script in a multi-megabyte
+    // compiled project. If the current bridge is present there is no legacy
+    // writer patch to remove; avoiding that regex pass is a major reload win.
+    const hugeWithCurrentBridge = source.length > 1_000_000
+      && source.includes('__pkVisualBridgeMode:1')
+      && !source.includes('__pkSafeDocumentWriter');
+    const withoutRejectedPatch = hugeWithCurrentBridge ? source : stripLegacyVisualRuntimePatch(source);
     const hygiene = hugeWithCurrentBridge
       ? { text: withoutRejectedPatch, repaired: false, diagnostics: [] as ScriptDiagnostic[] }
       : cleanVisualSource(withoutRejectedPatch);
@@ -507,11 +511,13 @@ function report(m){
   else{if(reportCount===25){reportCount++;try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:'+ additional script errors suppressed to keep Pk-Note responsive'},'*');}catch(_){}}return;}
   try{parent.postMessage({__pkVisualBridge:1,type:'runtime-error',message:String(m||'').slice(0,400)},'*');}catch(_){}
   try{if(document.getElementById('__pk-visual-error'))return;
+    var errorTimer=null;
     var box=document.createElement('div');box.id='__pk-visual-error';
-    box.style.cssText='position:fixed;left:8px;right:8px;top:8px;z-index:2147483000;background:rgba(69,10,10,.94);color:#fecaca;border:1px solid rgba(248,113,113,.5);border-radius:10px;padding:8px 12px;font:12px/1.45 ui-monospace,monospace;box-shadow:0 8px 24px rgba(0,0,0,.45);display:flex;gap:8px;align-items:flex-start';
+    box.style.cssText='position:fixed;left:8px;right:8px;top:8px;z-index:2147483000;background:rgba(7,26,51,.97);color:#dbeafe;border:1px solid rgba(30,73,118,.9);border-radius:10px;padding:8px 12px;font:12px/1.45 ui-monospace,monospace;box-shadow:0 8px 24px rgba(0,0,0,.45);display:flex;gap:8px;align-items:flex-start';
     var text=document.createElement('span');text.style.flex='1';text.textContent='Simulation script error: '+String(m||'Unknown error').slice(0,400);
-    var close=document.createElement('button');close.type='button';close.textContent='×';close.setAttribute('aria-label','Dismiss error');close.style.cssText='background:none;border:0;color:#fecaca;font-size:16px;cursor:pointer;line-height:1';close.onclick=function(){box.remove();};
+    var close=document.createElement('button');close.type='button';close.textContent='×';close.setAttribute('aria-label','Dismiss error');close.style.cssText='background:none;border:0;color:#dbeafe;font-size:16px;cursor:pointer;line-height:1';close.onclick=function(){if(errorTimer)clearTimeout(errorTimer);box.remove();};
     box.appendChild(text);box.appendChild(close);(document.body||document.documentElement).appendChild(box);
+    errorTimer=setTimeout(function(){box.remove();},180000);
   }catch(_){}}
 window.addEventListener('error',function(e){var t=e.target;if(t&&t!==window&&(t.tagName==='SCRIPT'||t.tagName==='LINK'||t.tagName==='IMG')){var local=t.getAttribute('src')||t.getAttribute('href')||'';report('Could not load "'+local+'" — include that file in the same ZIP or folder as the simulation.');return;}report((e.message||(e.error&&e.error.message)||'Unknown script error')+(e.lineno?' (line '+e.lineno+')':''));},true);
 window.addEventListener('unhandledrejection',function(e){report('Unhandled promise rejection: '+(e.reason&&e.reason.message||e.reason));});

@@ -8,6 +8,7 @@ import { cn } from '../lib/utils';
 import { extractYouTubeId } from '../lib/youtube';
 import { uploadImageFile } from '../supabase';
 import { compressImageFile, resolveLocalImage } from '../utils/mediaStore';
+import { ErrorNotice } from './ErrorNotice';
 
 /** Modal components extracted from App.tsx (behaviour unchanged). */
 export type MediaAlign = 'left' | 'center' | 'right';
@@ -245,7 +246,7 @@ const YouTubeModalContent = ({ isOpen, onClose, onInsert }: YouTubeModalProps) =
                     className={cn(
                       "w-full bg-white/5 border rounded-2xl px-4 py-3 text-sm outline-none transition-all placeholder:text-text/30",
                       url && isValid && "border-green-500/50 focus:border-green-500",
-                      url && !isValid && "border-red-500/50 focus:border-red-500",
+                      url && !isValid && "border-blue-500/50 focus:border-blue-500",
                       !url && "border-white/10 focus:border-accent"
                     )}
                   />
@@ -254,14 +255,14 @@ const YouTubeModalContent = ({ isOpen, onClose, onInsert }: YouTubeModalProps) =
                       {isValid ? (
                         <CheckCircle2 className="w-4 h-4 text-green-400" />
                       ) : (
-                        <AlertCircle className="w-4 h-4 text-red-400" />
+                        <AlertCircle className="w-4 h-4 text-blue-300" />
                       )}
                     </div>
                   )}
                 </div>
 
                 {url && !isValid && (
-                  <p className="text-xs text-red-400 mt-1.5 flex items-center gap-1">
+                  <p className="text-xs text-blue-300 mt-1.5 flex items-center gap-1">
                     <AlertCircle className="w-3.5 h-3.5" /> Please enter a valid YouTube video link, shorts, or 11-character video ID.
                   </p>
                 )}
@@ -684,8 +685,8 @@ const ImageModalContent = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
                           onError={() => setImgError(true)}
                         />
                       ) : (
-                        <div className="p-3 text-xs text-amber-400/90 flex flex-col items-center gap-1">
-                          <AlertCircle className="w-5 h-5 text-amber-400 mb-1" />
+                        <div className="p-3 text-xs text-blue-300/90 flex flex-col items-center gap-1">
+                          <AlertCircle className="w-5 h-5 text-blue-300 mb-1" />
                           <span>Preview blocked by host CORS policy</span>
                           <span className="text-[10px] text-text/40">The URL is stored and will be inserted directly into your note</span>
                         </div>
@@ -775,10 +776,11 @@ const ImageModalContent = ({ isOpen, onClose, userId, onInsert, onInsertBatch }:
               </div>
 
               {uploadError && (
-                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-                  <span>{uploadError}</span>
-                </div>
+                <ErrorNotice
+                  message={uploadError}
+                  onDismiss={() => setUploadError(null)}
+                  dismissLabel="Dismiss image upload error"
+                />
               )}
 
               <div className="flex justify-end gap-3 pt-3 border-t border-white/10">
@@ -1101,7 +1103,7 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
                     <p className="text-[11px] text-violet-300/90 mt-1.5 flex items-center gap-1.5"><CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> Detected: {describe(pasteClassified.sourceKind, pasteClassified.runnable, pasteClassified.language)}{pastePreview?.repaired ? ' · cleaned chat artifacts/syntax' : ''}</p>
                   )}
                   {tab === 'paste' && pastePreview?.diagnostics?.length ? (
-                    <p className="text-[11px] text-amber-300/90 mt-1.5 leading-relaxed" role="status">
+                    <p className="text-[11px] text-blue-300/90 mt-1.5 leading-relaxed" role="status">
                       Script error near line {pastePreview.diagnostics[0].line ?? '?'}: {pastePreview.diagnostics[0].message}. It will still be inserted with an error banner so you can inspect the source.
                     </p>
                   ) : null}
@@ -1149,14 +1151,15 @@ const VisualModalInner = ({ onClose, onInsert, onImportZip }: VisualModalProps) 
               )}
 
               {notice && (
-                <p className="text-[11px] text-amber-300/90 leading-relaxed bg-amber-500/10 border border-amber-400/20 rounded-xl px-3 py-2" role="status">{notice}</p>
+                <p className="text-[11px] text-blue-200/90 leading-relaxed bg-blue-950/40 border border-blue-500/30 rounded-xl px-3 py-2" role="status">{notice}</p>
               )}
 
               {error && (
-                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-center gap-2" role="alert">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
-                  <span>{error}</span>
-                </div>
+                <ErrorNotice
+                  message={error}
+                  onDismiss={() => setError(null)}
+                  dismissLabel="Dismiss visual error"
+                />
               )}
 
               <div className="flex justify-end gap-3 pt-3 border-t border-white/10">

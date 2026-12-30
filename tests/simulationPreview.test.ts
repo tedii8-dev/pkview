@@ -9,17 +9,17 @@ import { sanitizeNoteHtml } from '../src/uninote/lib/sanitizeNoteHtml';
 
 const PASCAL = fs.readFileSync(path.join(__dirname, 'assets/pascal/pascal.html'), 'utf8');
 
-describe('simulation preview visibility + white sliver accent', () => {
+describe('simulation preview visibility + line-free holder', () => {
   beforeEach(() => { document.body.innerHTML = ''; });
 
-  it('renders a framed, titled thumbnail card for a simulation with a visible white-sliver gear dot', async () => {
+  it('renders a titled thumbnail card without corner lines or accent slivers', async () => {
     const prepared = await prepareVisualBlob({ text: PASCAL, title: 'Dynamo Simulation' });
     const id = await registerPreparedVisual(prepared, 'dynamo.html');
     await hydrateVisuals(`[pk-visual](${id})`);
     const html = renderContent(`## DYNAMO SIMULATION:\n\n[pk-visual](${id}) @@center:large@@`);
     expect(html).toContain('visual-simulation-wrapper');
     expect(html).toContain('visual-simulation-card');
-    expect(html).toContain('visual-simulation-sliver');
+    expect(html).not.toContain('visual-simulation-sliver');
     expect(html).toContain('visual-open-btn');
     expect(html).toContain('data-visual-kind="simulation"');
     expect(html).toContain('Dynamo Simulation');
@@ -29,25 +29,25 @@ describe('simulation preview visibility + white sliver accent', () => {
     // from the gear SVG, leaving only the inner <circle r="3">.
     expect(html).toContain('<path d="M12.22 2h-.44');
     const css = fs.readFileSync(path.join(__dirname, '../src/app/globals.css'), 'utf8');
-    const cardRule = css.match(/\.visual-simulation-card\s*\{([^}]*)\}/)?.[1] || '';
-    expect(cardRule).not.toMatch(/\bborder\s*:/);
-    expect(cardRule).not.toContain('0 0 0 1px');
-    expect(cardRule).toMatch(/box-shadow:\s*none/);
+    const holderRule = css.match(/\.visual-simulation-card,\s*\.visual-simulation-bar,\s*\.visual-simulation-stage,\s*\.visual-simulation-stage iframe\s*\{([^}]*)\}/)?.[1] || '';
+    expect(holderRule).toContain('border: 0 !important');
+    expect(holderRule).toContain('outline: none !important');
+    expect(holderRule).toContain('box-shadow: none !important');
     expect(html).not.toContain('border-b border-white/15');
     const cardClass = html.match(/<div class="([^"]*visual-simulation-card[^"]*)"/)?.[1] || '';
     expect(cardClass).not.toMatch(/\b(shadow-2xl|ring|border)\b/);
     expect(css).toMatch(/\.visual-simulation-wrapper\s*\{\s*min-height:\s*220px/);
     expect(css).toMatch(/\.visual-simulation-stage\s*\{\s*min-height:\s*220px/);
-    expect(css).toMatch(/\.visual-simulation-wrapper > \.media-adjust-trigger::after[^}]*background:\s*#ffffff/i);
-    expect(css).toMatch(/\[data-visual-kind="simulation"\] > \.media-adjust-trigger[^}]*border:[^;]*rgba\(255, 255, 255, 0\.9\)/i);
+    expect(css).not.toContain('visual-simulation-sliver');
+    expect(css).not.toMatch(/\.visual-simulation-wrapper > \.media-adjust-trigger::after/);
     document.body.innerHTML = html;
     const card = document.querySelector('.visual-simulation-card');
     expect(card).toBeTruthy();
     expect((card as HTMLElement).querySelector('iframe')?.getAttribute('sandbox')).toBe('allow-scripts');
-    expect((card as HTMLElement).querySelector('.visual-simulation-sliver')).toBeTruthy();
+    expect((card as HTMLElement).querySelector('.visual-simulation-sliver')).toBeNull();
   });
 
-  it('gives a mislabeled text/html record the simulation card and sliver', async () => {
+  it('gives a mislabeled text/html record the line-free simulation card', async () => {
     // Simulate a legacy record whose stored kind was 'diagram' but MIME is HTML.
     const { registerLocalVisualAs, getLocalVisualMeta, computeVisualId } = await import('../src/uninote/lib/visualsStore');
     const blob = new Blob(['<!doctype html><html><body><canvas></canvas></body></html>'], { type: 'text/html' });
@@ -59,7 +59,7 @@ describe('simulation preview visibility + white sliver accent', () => {
     const html = renderContent(`[pk-visual](${id})`);
     expect(html).toContain('data-visual-kind="simulation"');
     expect(html).toContain('visual-simulation-wrapper');
-    expect(html).toContain('visual-simulation-sliver');
+    expect(html).not.toContain('visual-simulation-sliver');
   });
 
   it('keeps ordinary images free of the simulation-specific chrome', () => {

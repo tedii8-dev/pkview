@@ -1,7 +1,7 @@
 /* Pk-Note offline shell. Notes/images remain in IndexedDB; this caches only
  * same-origin application code and static assets. */
 const CACHE_PREFIX = 'pk-note-shell-';
-const CACHE = `${CACHE_PREFIX}v7`;
+const CACHE = `${CACHE_PREFIX}v8`;
 const ROOT = '/';
 const ROOT_URL = new URL(ROOT, self.location.origin).href;
 const PRECACHE_ASSETS = [
@@ -35,8 +35,15 @@ const cacheFirstAsset = url => sameOrigin(url) && (
 const requestFor = value => new Request(new URL(value, self.location.origin).href, { cache: 'no-store' });
 
 async function cacheResponse(cache, request, response) {
-  if (!response || !response.ok || response.type === 'opaque') return;
-  await cache.put(request, response.clone());
+  if (!response || !response.ok || response.type === 'opaque') return false;
+  try {
+    await cache.put(request, response.clone());
+    return true;
+  } catch {
+    // A full/quota-limited cache must not discard a valid network response or
+    // make an otherwise usable offline navigation fail.
+    return false;
+  }
 }
 
 async function fetchAndCache(cache, value) {
@@ -72,7 +79,8 @@ async function precacheShell() {
   // working older worker. Individual optional assets may fail independently.
   const rootResponse = await fetch(requestFor(ROOT_URL));
   if (!rootResponse.ok) throw new Error(`Offline shell unavailable: ${rootResponse.status}`);
-  await cacheResponse(cache, requestFor(ROOT_URL), rootResponse);
+  const rootCached = await cacheResponse(cache, requestFor(ROOT_URL), rootResponse);
+  if (!rootCached) throw new Error('Offline shell could not be cached');
   const html = await rootResponse.clone().text();
   const assets = new Set(PRECACHE_ASSETS);
   for (const match of html.matchAll(/(?:src|href)\s*=\s*["']([^"']+)["']/gi)) {
@@ -143,6 +151,14 @@ self.addEventListener('fetch', event => {
         if (response.ok && sameOrigin(new URL(response.url))) {
           const cache = await caches.open(CACHE);
           await cacheResponse(cache, requestFor(ROOT_URL), response);
+          return response;
+        }
+        if (!response.ok) {
+          // Captive portals and offline proxies sometimes return a 503 instead
+          // of rejecting fetch. Serve the saved app shell in that case too.
+          const cache = await caches.open(CACHE);
+          const cached = (await cache.match(request)) || (await cache.match(ROOT_URL));
+          if (cached) return cached;
         }
         return response;
       } catch {

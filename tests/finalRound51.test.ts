@@ -178,6 +178,7 @@ describe('inline simulation preview — lazy boot, no white side lines', () => {
     expect(html).toContain('visual-run-btn');
     expect(html).toContain('data-src="');
     expect(html).not.toMatch(/<iframe[^>]*\ssrc="/);
+    expect(html).not.toContain('visual-simulation-sliver');
     // The card itself no longer carries the white border/ring lines around the
     // black header; the header keeps its background without a separator line.
     const cardMatch = html.match(/<div class="visual-simulation-card([^"]*)"/);

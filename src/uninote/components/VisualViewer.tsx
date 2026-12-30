@@ -7,6 +7,7 @@ import {
 import { cn } from '../lib/utils';
 import { getLocalVisualRecord, hydrateVisuals, type VisualRecord } from '../lib/visualsStore';
 import { injectVisualBridge, repairVisualBlob } from '../lib/visualMarker';
+import { ErrorNotice } from './ErrorNotice';
 
 /**
  * Full-screen viewer for VS visuals: zoom (buttons / wheel / pinch),
@@ -485,11 +486,13 @@ const VisualViewerInner: React.FC<{ visualId: string; onClose: () => void }> = (
                     )}
                   </div>
                   {runtimeError && (
-                    <div className="absolute left-4 right-4 bottom-4 z-20 flex items-center gap-3 rounded-xl bg-red-950/90 border border-red-400/40 px-3 py-2 text-xs text-red-200 shadow-lg">
-                      <span className="flex-1 min-w-0 truncate" title={runtimeError}>Simulation script error: {runtimeError}</span>
-                      <button type="button" className="shrink-0 underline hover:text-white" onClick={() => void toggleSource()}>View source</button>
-                      <button type="button" className="shrink-0 text-red-300 hover:text-white" onClick={() => setRuntimeError(null)} aria-label="Dismiss error">×</button>
-                    </div>
+                    <ErrorNotice
+                      message={`Simulation script error: ${runtimeError}`}
+                      onDismiss={() => setRuntimeError(null)}
+                      className="absolute left-4 right-4 bottom-4 z-20"
+                      dismissLabel="Dismiss simulation error"
+                      actions={<button type="button" className="shrink-0 underline text-blue-200 hover:text-white" onClick={() => void toggleSource()}>View source</button>}
+                    />
                   )}
                   {isSimulation && frameState === 'loading' && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
