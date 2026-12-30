@@ -35,6 +35,8 @@ describe('portable HTML export', () => {
     expect(out).toMatch(/data-align="right"/);
     expect(out).toMatch(/data-size="small"/);
     expect(out).toContain('Export &lt;Test&gt;');
+    expect(out).toContain('<span class="visual-simulation-title">Live Sim</span>');
+    expect(out).toContain('alt="SVG"');
   });
 
   it('keeps an honest placeholder when a visual is absent from the backup', () => {

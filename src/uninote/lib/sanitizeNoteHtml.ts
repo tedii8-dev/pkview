@@ -12,9 +12,9 @@ const tags = [
   'tbody', 'tfoot', 'tr', 'th', 'td', 'iframe', 'button', 'svg', 'path', 'circle',
 ];
 const attributes = [
-  'style', 'class', 'title', 'href', 'src', 'alt', 'width', 'height', 'loading',
+  'style', 'class', 'title', 'href', 'src', 'alt', 'width', 'height', 'loading', 'hidden',
   'colspan', 'rowspan', 'start', 'type', 'aria-label',
-  'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size', 'data-visual-id', 'data-visual-kind',
+  'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size', 'data-visual-id', 'data-visual-kind', 'data-visual-title',
   // Deferred simulation source (inline sims boot only when the user taps Run).
   'data-src',
   'viewBox', 'fill', 'stroke', 'stroke-width', 'stroke-linecap',
@@ -35,7 +35,7 @@ const isSafeUrl = (value: string, image = false): boolean => {
 
 const ALLOWED_DATA_ATTRS = new Set([
   'data-video-id', 'data-raw-url', 'data-media-type', 'data-align', 'data-size',
-  'data-visual-id', 'data-visual-kind',
+  'data-visual-id', 'data-visual-kind', 'data-visual-title',
 ]);
 
 DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
@@ -61,8 +61,16 @@ DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
     const highlight = node.nodeName === 'MARK' && data.attrValue.match(
       /^background-color:\s*(#[a-f\d]{6});\s*color:\s*black;\s*border-radius:\s*2px;\s*padding:\s*0 4px;?$/i,
     );
-    data.keepAttr = Boolean(highlight);
+    const lazyVisualId = node.nodeName === 'IFRAME' ? (node.getAttribute('data-visual-id') || '').toLowerCase() : '';
+    const hiddenLazyVisual = node.nodeName === 'IFRAME' && isVisualId(lazyVisualId)
+      && getLocalVisualMeta(lazyVisualId)?.url === node.getAttribute('data-src')
+      && /^display\s*:\s*none\s*;?$/i.test(data.attrValue);
+    // The block utility on a simulation iframe can override the HTML hidden
+    // attribute. Preserve only this exact, ownership-checked lazy-player style;
+    // arbitrary note CSS remains forbidden.
+    data.keepAttr = Boolean(highlight || hiddenLazyVisual);
     if (highlight) data.attrValue = `background-color: ${highlight[1]}; color: black; border-radius: 2px; padding: 0 4px;`;
+    else if (hiddenLazyVisual) data.attrValue = 'display:none';
   }
   if (['fill', 'stroke'].includes(data.attrName)) {
     data.keepAttr = /^(none|currentColor|#[a-f\d]{3,8})$/i.test(data.attrValue);

@@ -1,6 +1,6 @@
 import { katex, renderNoteMath } from './lib/math';
 import { highlightSearch } from './lib/searchHighlight';
-import { planVaultImport, createVaultBackup, backupMarkdown, downloadFile } from './lib/vaultBackup';
+import { planVaultImport, createVaultBackup, backupMarkdown, downloadFile, selectNotesForExport, extractMarkdownAssetArchive } from './lib/vaultBackup';
 import { READING_FONTS, normalizeReadingFont, readingFontStack } from './lib/readingFonts';
 import { backupHtml } from './lib/htmlExport';
 import { getPwaState, subscribePwa, installPwa, applyPwaUpdate } from './lib/pwa';
@@ -1686,9 +1686,11 @@ export default function App() {
 
   const handleExportVault = (note: Note, currentSectionIndex = 0) => {
     editorFlushRef.current?.();
-    const latest = loadGuestNotes(user?.uid).find(item => item.id === note.id) || note;
+    // NoteEditor supplies its complete sectionsRef snapshot. Do not replace it
+    // with a possibly stale local mirror (especially for cloud-backed notes).
+    const latest = note;
     setExportCurrentOnly(false);
-    const folders = loadGuestFolders(user?.uid); const included = new Set<string>(); let parent = latest.folderId;
+    const folders = allFolders; const included = new Set<string>(); let parent = latest.folderId;
     while (parent && !included.has(parent)) { included.add(parent); parent = folders.find(folder => folder.id === parent)?.parentId || ''; }
     emitOverlayOpen();
     setExportTarget({ notes: [latest], folders: folders.filter(folder => included.has(folder.id)), title: latest.title, sectionIndex: currentSectionIndex }); window.dispatchEvent(new Event('pk-close-media-overlay'));
@@ -1708,8 +1710,7 @@ export default function App() {
     }
     editorFlushRef.current?.(); setIsExporting(true);
     try {
-      const current = loadGuestNotes(user?.uid);
-      const notes = exportTarget.notes.map(note => current.find(item => item.id === note.id) || note).map(note => exportCurrentOnly && exportTarget.sectionIndex !== undefined ? { ...note, sections: [note.sections[exportTarget.sectionIndex]] } : note);
+      const notes = selectNotesForExport(exportTarget.notes, exportTarget.sectionIndex, exportCurrentOnly);
       const backup = await createVaultBackup(notes, exportTarget.folders, async id => (await getLocalMediaBlob(id)) || (user ? (await fetchVaultBlobFromCloud(user.uid, id))?.blob || null : null), async (visualId: string) => readVisualForBackup(user?.uid, visualId));
       const content = format === 'json' ? JSON.stringify(backup) : format === 'md' ? backupMarkdown(backup) : backupHtml(backup);
       if (new TextEncoder().encode(content).length > 50 * 1024 * 1024) throw new Error('Export exceeds 50 MB. Export fewer notes or individual sections.');
@@ -1728,7 +1729,7 @@ export default function App() {
       } else {
         downloadFile(content, filename, mimeType);
       }
-      setExportTarget(null); showToast(directory ? 'Backup saved to your chosen folder.' : 'Export downloaded. Choose a save location in your browser if prompted; local images are included.', 'success');
+      setExportTarget(null); showToast(directory ? 'Backup saved to your chosen folder.' : 'Export downloaded. Choose a save location in your browser if prompted; local images and simulations are included where supported.', 'success');
     } catch (err: any) { showToast(`Export failed: ${err.message}`, 'error'); }
     finally { setIsExporting(false); }
   };
@@ -1741,7 +1742,19 @@ export default function App() {
     try {
       if (file.size > 50 * 1024 * 1024) throw new Error('Import exceeds 50 MB; split the backup into smaller vaults.');
       const raw = await file.text();
-      const parsed = /\.json$/i.test(file.name) ? JSON.parse(raw) : { title: file.name.replace(/\.[^.]+$/, ''), content: raw };
+      const isJson = /\.json$/i.test(file.name);
+      const markdownAssets = isJson ? null : extractMarkdownAssetArchive(raw);
+      const parsed = isJson ? JSON.parse(raw) : markdownAssets?.notes !== undefined ? {
+        notes: markdownAssets.notes,
+        folders: markdownAssets.folders || [],
+        media: markdownAssets.media,
+        visuals: markdownAssets.visuals,
+      } : {
+        title: file.name.replace(/\.[^.]+$/, ''),
+        content: markdownAssets?.content ?? raw,
+        ...(markdownAssets && Object.keys(markdownAssets.media).length ? { media: markdownAssets.media } : {}),
+        ...(markdownAssets && Object.keys(markdownAssets.visuals).length ? { visuals: markdownAssets.visuals } : {}),
+      };
       const existingFolders = loadGuestFolders(uid);
       const destination = currentParentId || existingFolders.find(folder => !folder.parentId)?.id || `folder_${crypto.randomUUID()}`;
       const plan = planVaultImport(parsed, destination);
@@ -2302,7 +2315,7 @@ export default function App() {
                         <button className="w-full p-3 rounded-xl border border-white/10 text-left" onClick={() => {
                           editorFlushRef.current?.(); setExportCurrentOnly(false);
                           emitOverlayOpen();
-                          setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay'));
+                          setExportTarget({ notes: allVaultNotes, folders: allFolders, title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay'));
                         }}><Download className="inline w-4 h-4 mr-2" />Export all notes & folders</button>
                       </div>
                       {/* Sync & Media health center */}
@@ -2323,7 +2336,7 @@ export default function App() {
                           </div>}
                           <div className="flex gap-2 pt-1">
                             {user && <button onClick={() => { void handleSyncLocalToCloud(); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Retry cloud sync</button>}
-                            <button onClick={() => { emitOverlayOpen(); setExportTarget({ notes: loadGuestNotes(user?.uid), folders: loadGuestFolders(user?.uid), title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay')); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
+                            <button onClick={() => { setExportCurrentOnly(false); emitOverlayOpen(); setExportTarget({ notes: allVaultNotes, folders: allFolders, title: 'Pk-Note-Vault' }); setIsUserDrawerOpen(false); window.dispatchEvent(new Event('pk-close-media-overlay')); }} className="flex-1 py-2 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-text transition-all cursor-pointer">Download backup</button>
                           </div>
                           {mediaHealth?.missing ? <p className="text-xs text-blue-300">Some images exist nowhere (this browser or cloud). Notes and layouts are intact — re-insert those images to restore them.</p> : null}
                         </div>
@@ -3037,10 +3050,10 @@ export default function App() {
       {exportTarget && <div className="fixed inset-0 z-[200] bg-black/70 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Export notes">
         <div className="bg-surface text-text border border-subtle rounded-2xl p-6 w-full max-w-md space-y-4">
           <h2 className="font-bold text-xl">Export {exportTarget.notes.length} note(s)</h2>
-          <p className="text-sm text-muted">JSON includes all selected notes, folders, timestamps and local image Blobs. Markdown and HTML include all selected sections. External URLs remain external.</p>
-          {exportTarget.sectionIndex !== undefined && <label className="flex gap-2 text-sm"><input type="checkbox" checked={exportCurrentOnly} onChange={e => setExportCurrentOnly(e.target.checked)} />Current section only</label>}
+          <p className="text-sm text-muted">Choose whole-note/all-sections or current-section-only scope. JSON and Markdown include referenced images and simulations; HTML is a static preview.</p>
+          {exportTarget.sectionIndex !== undefined && <label className="flex gap-2 text-sm"><input type="checkbox" checked={exportCurrentOnly} onChange={e => setExportCurrentOnly(e.target.checked)} />Current section only (leave unchecked for the whole note)</label>}
           <div className="flex gap-2">{(['json', 'md', 'html'] as const).map(format => <button key={format} disabled={isExporting} className="p-3 rounded-lg bg-accent text-on-accent disabled:opacity-50" onClick={() => void exportNotes(format)}>{format.toUpperCase()}</button>)}</div>
-          <button disabled={isExporting} className="w-full p-3 rounded-lg border border-subtle text-sm disabled:opacity-50" onClick={() => void exportNotes('json', true)}>{typeof window !== 'undefined' && typeof (window as any).showDirectoryPicker === 'function' ? 'Choose a folder & save full backup' : 'Download full backup (choose location if prompted)'}</button>
+          <button disabled={isExporting} className="w-full p-3 rounded-lg border border-subtle text-sm disabled:opacity-50" onClick={() => void exportNotes('json', true)}>{typeof window !== 'undefined' && typeof (window as any).showDirectoryPicker === 'function' ? 'Choose a folder & save backup' : 'Download backup (choose location if prompted)'}</button>
           <button disabled={isExporting} className="underline text-sm" onClick={() => setExportTarget(null)}>Cancel</button>
         </div>
       </div>}
@@ -3448,8 +3461,16 @@ export const MarkdownPreview = React.memo(({ content, isEditing, searchQuery = '
         const card = runBtn.closest('.visual-simulation-card') as HTMLElement | null;
         const frame = card?.querySelector('iframe[data-src]') as HTMLIFrameElement | null;
         if (frame) {
-          frame.setAttribute('src', frame.getAttribute('data-src') || '');
+          const deferredSource = frame.getAttribute('data-src') || '';
+          const visualId = (frame.getAttribute('data-visual-id') || '').toLowerCase();
+          // Repair/hydration may have minted a newer URL and revoked the old
+          // deferred one. Always run from the store's current owned URL.
+          const currentSource = visualId ? getLocalVisualMeta(visualId)?.url || resolveLocalVisual(visualId) : '';
+          const source = currentSource || deferredSource;
+          if (!source) return;
+          frame.setAttribute('src', source);
           frame.removeAttribute('data-src');
+          frame.removeAttribute('hidden');
           frame.style.display = 'block';
         }
         runBtn.remove();
@@ -5215,12 +5236,12 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
             <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           </button>
 
-          {/* Export Vault (.json) */}
+          {/* Export note as JSON, Markdown, or standalone HTML */}
           <button
             type="button"
             onClick={handleExportVault}
             className="p-2 sm:p-2.5 rounded-xl bg-white/5 border border-white/10 text-text/60 hover:text-accent hover:bg-white/10 transition-all flex items-center justify-center min-w-[36px] min-h-[36px]"
-            title="Export Full Vault (.json)"
+            title="Export note (.json, .md, .html)"
           >
             <FileJson className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           </button>
@@ -6679,7 +6700,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({
                   onClick={handleExportVault}
                   className="w-full py-4 rounded-2xl bg-accent text-on-accent font-bold flex items-center justify-center gap-3 hover:bg-accent/90 transition-all"
                 >
-                  <FileJson className="w-5 h-5" /> Vault Export (.json)
+                  <FileJson className="w-5 h-5" /> Export note (.json, .md, .html)
                 </button>
 
                 <div className="text-center">

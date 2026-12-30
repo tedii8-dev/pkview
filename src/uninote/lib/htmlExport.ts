@@ -19,9 +19,9 @@ export function backupHtml(backup: VaultBackup): string {
   // simulations offline. Code stays sandboxed (allow-scripts only, opaque origin).
   container.querySelectorAll('.visual-embed-wrapper').forEach(wrapper => {
     const id = (wrapper.getAttribute('data-visual-id') || '').toLowerCase();
-    const kind = wrapper.getAttribute('data-visual-kind') || 'visual';
-    const title = wrapper.getAttribute('data-visual-title') || 'Visual';
     const entry = backup.visuals?.[id];
+    const kind = entry?.kind || wrapper.getAttribute('data-visual-kind') || 'visual';
+    const title = entry?.title || wrapper.getAttribute('data-visual-title') || 'Visual';
     if (!entry || !/^data:[a-z0-9.+-]+\/[^;]+;base64,/i.test(entry.dataUrl)) {
       const placeholder = document.createElement('div');
       placeholder.className = 'visual-placeholder';

@@ -1,4 +1,4 @@
-import type { Note, Folder } from '../supabase';
+import type { Note, NoteSection, Folder } from '../supabase';
 import { getMediaReferences } from './mediaPromotion';
 import { dataUrlToBlob } from '../utils/mediaStore';
 import { dataUrlToBlobGeneral } from './visualsStore';
@@ -6,6 +6,128 @@ import { getVisualReferences, isVisualId } from './visualMarker';
 export interface VaultVisual { mime: string; kind: string; title: string; dataUrl: string; sourceKind?: string; filename?: string; sourceText?: string }
 export interface VaultBackup { format: 'uninote-vault'; version: 2 | 3; exportedAt: number; notes: Note[]; folders: Folder[]; media: Record<string, string>; visuals?: Record<string, VaultVisual> }
 export interface ImportPlan { notes: Note[]; folders: Folder[]; media: Record<string, string>; visuals: Record<string, VaultVisual> }
+
+/** Apply the dialog's scope to an immutable export snapshot. In particular,
+ * never re-read a possibly stale local mirror while exporting a cloud note. */
+export function selectNotesForExport(notes: Note[], sectionIndex: number | undefined, currentOnly: boolean): Note[] {
+  if (!currentOnly || sectionIndex === undefined) return notes;
+  return notes.map(note => {
+    const section = note.sections[sectionIndex];
+    if (!section) throw new Error(`Cannot export section ${sectionIndex + 1}: note "${note.title}" does not contain it.`);
+    return { ...note, sections: [section] };
+  });
+}
+
+/* Markdown is readable on its own, but IDs alone are not portable. Keep the
+ * Markdown body intact and append an invisible manifest. It contains the same
+ * asset data URLs as JSON backups plus structural metadata and offsets into
+ * the body, so importing restores notes, sections, and assets without keeping
+ * a second copy of the note text. */
+const MARKDOWN_ASSET_MARKER = '<!-- pk-note-assets:v1';
+const MARKDOWN_ASSET_PREFIX = `${MARKDOWN_ASSET_MARKER}\n`;
+const MARKDOWN_ASSET_SUFFIX = '\n-->';
+
+// JSON syntax never uses these characters outside strings. Escaping them keeps
+// user-authored titles/sourceText from terminating the HTML comment early.
+const escapeMarkdownCommentJson = (value: unknown): string => JSON.stringify(value)
+  .replace(/&/g, '\\u0026')
+  .replace(/</g, '\\u003c')
+  .replace(/>/g, '\\u003e')
+  .replace(/--/g, '-\\u002d');
+
+// A cheap integrity check for the offset-based structural manifest. If a user
+// edits the readable Markdown or an editor changes its line endings, the body
+// is imported as edited Markdown rather than being sliced at stale offsets.
+const markdownBodyHash = (value: string): string => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    hash = Math.imul(hash ^ (code & 0xff), 0x01000193);
+    hash = Math.imul(hash ^ (code >>> 8), 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+};
+
+export interface MarkdownAssetArchive {
+  content: string;
+  media: Record<string, string>;
+  visuals: Record<string, VaultVisual>;
+  /** Present for manifests written by the structural v1 exporter. */
+  notes?: Note[];
+  folders?: Folder[];
+}
+
+type MarkdownSectionRecord = Omit<NoteSection, 'content'> & {
+  contentStart: number;
+  contentEnd: number;
+};
+type MarkdownNoteRecord = Omit<Note, 'sections'> & { sections: MarkdownSectionRecord[] };
+
+/** Extract the optional manifest written by backupMarkdown. Ordinary Markdown
+ * remains unchanged; a malformed manifest fails instead of silently dropping
+ * its referenced assets or note structure. */
+export function extractMarkdownAssetArchive(input: string): MarkdownAssetArchive | null {
+  const markerPattern = /<!-- pk-note-assets:v1(?:\r?\n)/g;
+  let marker: RegExpExecArray | null = null;
+  let markerMatch: RegExpExecArray | null;
+  while ((markerMatch = markerPattern.exec(input))) marker = markerMatch;
+  if (!marker) return null;
+  const jsonStart = marker.index + marker[0].length;
+  const suffixPattern = /\r?\n-->/g;
+  suffixPattern.lastIndex = jsonStart;
+  const suffix = suffixPattern.exec(input);
+  if (!suffix || input.slice(suffix.index + suffix[0].length).trim()) {
+    throw new Error('Invalid Pk-Note Markdown asset manifest');
+  }
+  const end = suffix.index;
+  let parsed: any;
+  try { parsed = JSON.parse(input.slice(jsonStart, end)); }
+  catch { throw new Error('Invalid Pk-Note Markdown asset manifest'); }
+  if (!object(parsed) || parsed.format !== 'pk-note-markdown-assets' || parsed.version !== 1
+    || parsed.media != null && !object(parsed.media) || parsed.visuals != null && !object(parsed.visuals)
+    || parsed.structure != null && !object(parsed.structure)) {
+    throw new Error('Invalid Pk-Note Markdown asset manifest');
+  }
+  const withSeparator = input.slice(0, marker.index);
+  // backupMarkdown adds exactly two newlines before the manifest. Remove only
+  // that separator, leaving any trailing whitespace in the note itself intact.
+  const content = withSeparator.endsWith('\n\n') ? withSeparator.slice(0, -2)
+    : withSeparator.endsWith('\r\n\r\n') ? withSeparator.slice(0, -4) : withSeparator;
+  const result: MarkdownAssetArchive = {
+    content,
+    media: (parsed.media || {}) as Record<string, string>,
+    visuals: (parsed.visuals || {}) as Record<string, VaultVisual>,
+  };
+  if (parsed.structure == null) return result;
+  if (!Array.isArray(parsed.structure.notes) || !Array.isArray(parsed.structure.folders)
+    || typeof parsed.structure.bodyHash !== 'string') {
+    throw new Error('Invalid Pk-Note Markdown structure manifest');
+  }
+  // The readable body may have been edited after export. Keep that edited body
+  // and its assets, but do not trust offsets into a different string.
+  if (markdownBodyHash(content) !== parsed.structure.bodyHash) return result;
+  try {
+    result.notes = (parsed.structure.notes as MarkdownNoteRecord[]).map(record => {
+      if (!object(record) || !Array.isArray(record.sections)) throw new Error('Invalid note');
+      const { sections, ...noteMetadata } = record;
+      return {
+        ...noteMetadata,
+        sections: sections.map(section => {
+          if (!object(section) || !Number.isInteger(section.contentStart) || !Number.isInteger(section.contentEnd)
+            || section.contentStart < 0 || section.contentEnd < section.contentStart || section.contentEnd > content.length) {
+            throw new Error('Invalid section offset');
+          }
+          const { contentStart, contentEnd, ...sectionMetadata } = section;
+          return { ...sectionMetadata, content: content.slice(contentStart, contentEnd) } as NoteSection;
+        }),
+      } as Note;
+    });
+    result.folders = parsed.structure.folders as Folder[];
+  } catch {
+    throw new Error('Invalid Pk-Note Markdown structure manifest');
+  }
+  return result;
+}
 
 const ARCHIVED_BLOB_LIMIT = 25 * 1024 * 1024;
 
@@ -173,7 +295,34 @@ export async function blobDataUrl(blob: Blob, declaredMime?: string): Promise<st
   return `data:${mime};base64,${btoa(binary)}`;
 }
 export function backupMarkdown(backup: VaultBackup): string {
-  return backup.notes.map(note => `# ${note.title}\n\n` + note.sections.map(section => `## ${section.title}\n\n${section.content.replace(/(^|[\s(])(media_[a-zA-Z0-9._-]+)(?=[\s)"']|$)/gm, (_, prefix, id) => prefix + (backup.media[id] || id)).replace(/visual_[a-f0-9]{64}\.[a-z0-9]+/gi, id => `[visual: ${backup.visuals?.[id.toLowerCase()]?.title || id}]`)}`).join('\n\n')).join('\n\n---\n\n');
+  let markdown = '';
+  const noteRecords: MarkdownNoteRecord[] = [];
+  backup.notes.forEach((note, noteIndex) => {
+    if (noteIndex) markdown += '\n\n---\n\n';
+    markdown += `# ${note.title}\n\n`;
+    const { sections, ...noteMetadata } = note;
+    const sectionRecords: MarkdownSectionRecord[] = [];
+    sections.forEach((section, sectionIndex) => {
+      if (sectionIndex) markdown += '\n\n';
+      markdown += `## ${section.title}\n\n`;
+      const contentStart = markdown.length;
+      markdown += section.content;
+      const contentEnd = markdown.length;
+      const { content: _content, ...sectionMetadata } = section;
+      sectionRecords.push({ ...sectionMetadata, contentStart, contentEnd });
+    });
+    noteRecords.push({ ...noteMetadata, sections: sectionRecords });
+  });
+  const media = backup.media || {};
+  const visuals = backup.visuals || {};
+  const archive = {
+    format: 'pk-note-markdown-assets',
+    version: 1,
+    ...(Object.keys(media).length ? { media } : {}),
+    ...(Object.keys(visuals).length ? { visuals } : {}),
+    structure: { notes: noteRecords, folders: backup.folders || [], bodyHash: markdownBodyHash(markdown) },
+  };
+  return `${markdown}\n\n${MARKDOWN_ASSET_PREFIX}${escapeMarkdownCommentJson(archive)}${MARKDOWN_ASSET_SUFFIX}`;
 }
 export function downloadFile(content: string, filename: string, type: string) {
   const url = URL.createObjectURL(new Blob([content], { type }));
